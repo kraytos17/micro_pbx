@@ -210,6 +210,45 @@ def test_relay_keeps_up_with_three_calls(phones, logs_dir):
     assert max(delays) < 0.1, f"worst delay {max(delays) * 1000:.0f}ms"
 
 
+def ringing_call(phones):
+    out = phones["alice"].invite("bob")
+    incoming = phones["bob"].ring()
+    phones["alice"].expect("SIP/2.0 180")
+    return out, incoming
+
+
+def finish_cancel(phones, incoming, cancel):
+    """The callee obeys `cancel` and the caller hears the 487."""
+    bob = phones["bob"]
+    bob.respond(cancel, "200 OK", incoming.tag)
+    bob.respond(incoming.invite_msg, "487 Request Terminated", incoming.tag)
+    assert bob.recv().startswith("ACK ")
+    phones["alice"].expect("SIP/2.0 487")
+
+
+def test_lost_cancel_is_sent_again(phones, logs_dir):
+    out, incoming = ringing_call(phones)
+    out.cancel()
+    phones["alice"].expect("SIP/2.0 200")
+    first = phones["bob"].recv()
+    assert first.startswith("CANCEL ")
+    # Bob never answers the first copy, as if it were lost.
+    again = phones["bob"].recv()
+    assert again == first
+    finish_cancel(phones, incoming, again)
+    # Answered, so no more copies.
+    phones["bob"].expect_silence(2)
+
+
+def test_repeated_cancel_gets_200_again(phones, logs_dir):
+    out, incoming = ringing_call(phones)
+    out.cancel()
+    phones["alice"].expect("SIP/2.0 200")
+    out.cancel()
+    assert phones["alice"].recv().startswith("SIP/2.0 200")
+    finish_cancel(phones, incoming, phones["bob"].recv())
+
+
 @pytest.mark.slow
 def test_answer_never_acked_frees_the_call(phones, logs_dir):
     out = phones["alice"].invite("bob")

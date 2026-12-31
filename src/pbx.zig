@@ -238,22 +238,22 @@ pub const Pbx = struct {
         var dit = self.calls.iterator();
         while (dit.next()) |entry| {
             const dlg = entry.value_ptr;
-            if (dlg.invite_txn) |*t| {
-                if (txn.tickOne(now_ms, t.id, t)) |ev| {
-                    switch (ev) {
-                        .retransmit => |r| {
-                            self.socket.sendTo(r.data, r.addr) catch |err| {
-                                log.err("retransmit {s} failed: {}", .{ r.branch, err });
+            for ([_]*?txn.Transaction{ &dlg.cancel_txn, &dlg.invite_txn }) |slot| {
+                const t = if (slot.*) |*t| t else continue;
+                const ev = txn.tickOne(now_ms, t.id, t) orelse continue;
+                switch (ev) {
+                    .retransmit => |r| {
+                        self.socket.sendTo(r.data, r.addr) catch |err| {
+                            log.err("retransmit {s} failed: {}", .{ r.branch, err });
+                        };
+                    },
+                    .expired => |id| {
+                        if (id.method == .INVITE) {
+                            expired.append(self.allocator, id) catch |err| {
+                                log.err("expiry queue failed: {}", .{err});
                             };
-                        },
-                        .expired => |id| {
-                            if (id.method == .INVITE) {
-                                expired.append(self.allocator, id) catch |err| {
-                                    log.err("expiry queue failed: {}", .{err});
-                                };
-                            }
-                        },
-                    }
+                        }
+                    },
                 }
             }
         }
@@ -737,7 +737,7 @@ pub const Pbx = struct {
         fwd_buf: []u8,
     ) !void {
         var branch_buf: [32]u8 = undefined;
-        const branch = proxy.generateBranch(&branch_buf, self.io);
+        const branch = proxy.derivedBranch(&branch_buf, req.call_id, req.via_branch);
         const found = self.calls.getPtr(req.call_id);
         if (found != null and found.?.call.isParty(from)) {
             const dlg = found.?;
@@ -812,6 +812,10 @@ pub const Pbx = struct {
     ) !void {
         if (self.calls.getPtr(req.call_id)) |dlg| {
             const call_ctx = &dlg.call;
+            // A repeated CANCEL: the first 200 may have been lost.
+            if (call_ctx.isCaller(from) and call_ctx.state == .canceling) {
+                return proxy.sendResponse(&self.socket, from, resp_buf, 200, "OK", req);
+            }
             if (call_ctx.isCaller(from) and (call_ctx.state == .proceeding or call_ctx.state == .ringing)) {
                 call_ctx.state = .canceling;
                 log.info("call {s} canceling", .{req.call_id});
@@ -825,9 +829,17 @@ pub const Pbx = struct {
                     proxy.sendResponse(&self.socket, from, resp_buf, 481, "Call Leg Does Not Exist", req) catch {};
                     return;
                 };
-                proxy.handleCancel(req, from, callee, self.pbx_addr, branch, &self.socket, resp_buf, fwd_buf) catch |err| {
+                const forwarded = proxy.handleCancel(req, from, callee, self.pbx_addr, branch, &self.socket, resp_buf, fwd_buf) catch |err| {
                     log.err("handleCancel error: {}", .{err});
+                    return;
                 };
+
+                const now_ms = std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds();
+                if (txn.makeTransaction(dlg.arena.allocator(), now_ms, branch, .CANCEL, .non_invite, forwarded, callee)) |t| {
+                    dlg.cancel_txn = t;
+                } else |err| {
+                    log.warn("untracked CANCEL under pressure: {}", .{err});
+                }
             } else {
                 proxy.sendResponse(&self.socket, from, resp_buf, 481, "Call Leg Does Not Exist", req) catch {};
             }
@@ -868,6 +880,8 @@ pub const Pbx = struct {
     fn answerInvite(self: *Pbx, dlg: *call.Dialog, resp: msg.Response, data: []u8, from: std.Io.net.IpAddress, dest_addr: std.Io.net.IpAddress, fwd_buf: []u8, comptime raced: bool) void {
         const call_ctx = &dlg.call;
         call_ctx.state = .answered;
+        // A CANCEL that lost the race has nothing left to cancel.
+        dlg.cancel_txn = null;
         call_ctx.last_activity_ms = std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds();
         if (raced) {
             log.info("call {s} answered after CANCEL race ({d} {s})", .{ resp.call_id, resp.status_code, resp.reason_phrase });
@@ -912,7 +926,12 @@ pub const Pbx = struct {
         log.debug("SIP RESPONSE: {} {s}", .{ resp.status_code, resp.reason_phrase });
         // CANCEL and MESSAGE were already answered directly to their sender.
         if (resp.cseq_method == .CANCEL) {
-            log.debug("dropping downstream CANCEL response {d}", .{resp.status_code});
+            // Any final answer ends the resending.
+            if (resp.status_code >= 200) {
+                if (self.calls.getPtr(resp.call_id)) |dlg| {
+                    if (dlg.call.expectsResponseFrom(from)) dlg.cancel_txn = null;
+                }
+            }
             return;
         }
         if (resp.cseq_method == .MESSAGE) {
@@ -2907,6 +2926,63 @@ test "e2e established call is dropped when idle, kept while audio arrives" {
     p.server.handleTimeout();
     try std.testing.expect(!p.server.calls.contains("c-idle"));
     try std.testing.expect(p.server.rtp_sessions.getSession("c-idle") == null);
+}
+
+test "e2e forwarded CANCEL is resent until the callee answers it" {
+    var p: Peers = undefined;
+    try p.init("c-can");
+    defer p.deinit();
+
+    try p.reply("180 Ringing", "c-can", 1, "");
+    _ = try p.atAlice();
+    const cancel = try parseRequest("CANCEL sip:bob@127.0.0.1:5060 SIP/2.0\r\n" ++
+        "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKpeer\r\n" ++
+        "From: <sip:alice@127.0.0.1:5060>;tag=aliceTag\r\n" ++
+        "To: <sip:bob@127.0.0.1:5060>\r\n" ++
+        "Call-ID: c-can\r\n" ++
+        "CSeq: 1 CANCEL\r\n" ++
+        "Content-Length: 0\r\n\r\n");
+    for (0..2) |_| {
+        try p.server.onCancel(cancel, p.alice_addr, &p.resp_buf, &p.fwd_buf);
+        try std.testing.expect(std.mem.startsWith(u8, try p.atAlice(), "SIP/2.0 200 "));
+    }
+    try std.testing.expect(std.mem.startsWith(u8, try p.atBob(), "CANCEL "));
+    try Peers.expectSilence(&p.bob);
+
+    p.server.calls.getPtr("c-can").?.cancel_txn.?.next_fire_at_ms = 0;
+    p.server.handleTimeout();
+    try std.testing.expect(std.mem.startsWith(u8, try p.atBob(), "CANCEL "));
+
+    try deliverResponse(&p.server, "SIP/2.0 200 OK\r\n" ++
+        "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKx\r\n" ++
+        "From: <sip:alice@127.0.0.1:5060>;tag=aliceTag\r\n" ++
+        "To: <sip:bob@127.0.0.1:5060>;tag=bobTag\r\n" ++
+        "Call-ID: c-can\r\n" ++
+        "CSeq: 1 CANCEL\r\n" ++
+        "Content-Length: 0\r\n\r\n", p.bob_addr, &p.fwd_buf);
+    try std.testing.expect(p.server.calls.get("c-can").?.cancel_txn == null);
+}
+
+test "e2e copies of one BYE are forwarded with one branch" {
+    var p: Peers = undefined;
+    try p.init("c-byes");
+    defer p.deinit();
+
+    try p.reply("200 OK", "c-byes", 1, test_answer_sdp);
+    _ = try p.atAlice();
+    const bye = try parseRequest("BYE sip:bob@127.0.0.1:5060 SIP/2.0\r\n" ++
+        "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKbyes\r\n" ++
+        "From: <sip:alice@127.0.0.1:5060>;tag=aliceTag\r\n" ++
+        "To: <sip:bob@127.0.0.1:5060>;tag=bobTag\r\n" ++
+        "Call-ID: c-byes\r\n" ++
+        "CSeq: 2 BYE\r\n" ++
+        "Content-Length: 0\r\n\r\n");
+    var first: [1024]u8 = undefined;
+    try p.server.onBye(bye, p.alice_addr, &p.fwd_buf);
+    const one = try p.atBob();
+    @memcpy(first[0..one.len], one);
+    try p.server.onBye(bye, p.alice_addr, &p.fwd_buf);
+    try std.testing.expectEqualStrings(first[0..one.len], try p.atBob());
 }
 
 // Allocation baselines print per-op heap traffic. They count over

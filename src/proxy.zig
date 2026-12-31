@@ -114,10 +114,20 @@ pub fn handleCancel(
     socket: *transport.UdpSocket,
     resp_buf: []u8,
     fwd_buf: []u8,
-) !void {
+) ![]u8 {
     try sendResponse(socket, caller_addr, resp_buf, 200, "OK", req);
     const forwarded = try buildCancelRequest(req, pbx_addr, invite_branch, fwd_buf);
     try socket.sendTo(forwarded, callee_addr);
+    return forwarded;
+}
+
+/// A branch that is the same for every copy of a request, so the next hop
+/// recognises a retransmission.
+pub fn derivedBranch(buf: *[32]u8, call_id: []const u8, client_branch: []const u8) []u8 {
+    var hasher = std.hash.Wyhash.init(0);
+    hasher.update(call_id);
+    hasher.update(client_branch);
+    return std.fmt.bufPrint(buf, "z9hG4bK{x}", .{hasher.final()}) catch unreachable;
 }
 
 /// Copies `raw` into `out` without the top Via value and returns that slice of `out`.

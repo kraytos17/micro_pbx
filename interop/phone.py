@@ -179,6 +179,10 @@ class Call:
         self.phone.send(self.phone.request(
             "ACK", self.peer, self.id, self.cseq, self.local, self.remote))
 
+    def cancel(self):
+        self.phone.send(self.phone.request(
+            "CANCEL", self.peer, self.id, self.cseq, self.local, self.remote))
+
     def bye(self):
         self.cseq += 1
         self.phone.send(self.phone.request(

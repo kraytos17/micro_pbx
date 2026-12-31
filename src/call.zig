@@ -120,6 +120,8 @@ pub const Dialog = struct {
     call: Call,
     /// INVITE client transaction, if one is running.
     invite_txn: ?txn.Transaction,
+    /// The forwarded CANCEL, resent until the callee answers it.
+    cancel_txn: ?txn.Transaction = null,
     /// Owns the dialog's allocations; freed by removeCall.
     arena: *std.heap.ArenaAllocator,
 
@@ -206,6 +208,9 @@ pub fn nextDialogTimeout(dialogs: *std.StringHashMap(Dialog), now_ms: i64) i64 {
     while (it.next()) |entry| {
         if (entry.value_ptr.call.deadline()) |at| {
             if (at - now_ms < min_timeout) min_timeout = at - now_ms;
+        }
+        if (entry.value_ptr.cancel_txn) |*t| {
+            if (t.state != .terminated) min_timeout = @min(min_timeout, t.next_fire_at_ms - now_ms);
         }
         if (entry.value_ptr.invite_txn) |*t| {
             if (t.state == .terminated) continue;

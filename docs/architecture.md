@@ -114,7 +114,9 @@ These are not challenged; the source address identifies the sender.
   once, but the dialog stays until the response arrives so it can be routed, or
   for 32s if none does.
 - **CANCEL** is accepted from the caller while the call is proceeding or
-  ringing. The caller gets 200 and the callee a CANCEL on the INVITE's branch.
+  ringing. The caller gets 200 (again for a repeat) and the callee a CANCEL on
+  the INVITE's branch, resent until answered or for 32s.
+- Copies of one BYE are forwarded with the same branch.
 
 A BYE or CANCEL that does not match gets 481.
 

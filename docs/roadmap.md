@@ -21,7 +21,8 @@ Limitations and open work. Last reviewed 2026-12-31.
 - A call silent for 30 minutes (no audio, no SIP) is forgotten, without telling
   the phones. A very long hold that sends nothing loses its audio.
 - No session timers. SDP in an ACK (offerless re-INVITE) is not rewritten.
-- Only INVITE is retransmitted by the PBX.
+- The PBX retransmits only INVITE and CANCEL; other requests rely on the
+  sender's retransmissions.
 - MESSAGE's `200 OK` means accepted, not delivered.
 - Relay ports start at 10000, advance by 4 and wrap at 60000. A call is refused
   with 503 if 100 pairs in a row are busy.
@@ -45,7 +46,6 @@ and add what breaks to the bugs above.
 - Registrations that survive a restart.
 - `Session-Expires`.
 - Use the `Contact` URI as the registered address.
-- Retransmission for forwarded BYE and CANCEL.
 - 407 proxy authentication, if a client needs it.
 - A Zig test user agent (`zig build interop`) once SIPp's limitations cost more
   than writing one.
