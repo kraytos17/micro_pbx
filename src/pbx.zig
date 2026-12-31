@@ -129,7 +129,7 @@ pub const Pbx = struct {
 
             log.debug("--- Received {} bytes ---", .{result.data.len});
             const message = parser.parse(result.data) catch |err| {
-                log.warn("parse error: {}", .{err});
+                self.onUnparsed(err, result.data, result.from, &resp_buf);
                 continue;
             };
             switch (message) {
@@ -163,6 +163,22 @@ pub const Pbx = struct {
                 .response => |resp| self.handleResponse(resp, result.data, result.from, &fwd_buf),
             }
         }
+    }
+
+    /// Answers requests with an unsupported method with 501; other
+    /// unparsable datagrams are only logged.
+    fn onUnparsed(self: *Pbx, err: anyerror, data: []const u8, from: std.Io.net.IpAddress, resp_buf: []u8) void {
+        if (err != error.UnknownMethod or std.mem.startsWith(u8, data, "SIP/")) {
+            log.warn("parse error: {}", .{err});
+            return;
+        }
+        const response = proxy.buildNotImplemented(data, resp_buf) catch |build_err| {
+            log.warn("cannot answer unsupported method: {}", .{build_err});
+            return;
+        };
+        self.socket.sendTo(response, from) catch |send_err| {
+            log.warn("send 501 failed: {}", .{send_err});
+        };
     }
 
     /// Authenticates and applies a REGISTER, answering `from`.
@@ -2041,6 +2057,39 @@ test "e2e MESSAGE forwards the request and absorbs the callee's response" {
         "Content-Length: 0\r\n" ++
         "\r\n", bob_addr, &fwd_buf);
     try std.testing.expectError(error.Timeout, bob.recvFromTimeout(&recv_buf, transport.timeoutMs(100)));
+}
+
+test "e2e unsupported method gets 501 and the INVITE carries Record-Route" {
+    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    defer server.deinit();
+
+    var peer = try transport.UdpSocket.init(std.testing.io, 0);
+    defer peer.deinit();
+    const peer_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(peer.socket.address.ip4.port) };
+
+    var resp_buf: [4096]u8 = undefined;
+    var fwd_buf: [4096]u8 = undefined;
+    var recv_buf: [4096]u8 = undefined;
+
+    const update = "UPDATE sip:bob@127.0.0.1 SIP/2.0\r\n" ++
+        "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKupd\r\n" ++
+        "From: <sip:alice@127.0.0.1>;tag=a\r\n" ++
+        "To: <sip:bob@127.0.0.1>;tag=b\r\n" ++
+        "Call-ID: upd-1\r\n" ++
+        "CSeq: 3 UPDATE\r\n" ++
+        "Content-Length: 0\r\n\r\n";
+    try std.testing.expectError(error.UnknownMethod, parser.parse(update));
+    server.onUnparsed(error.UnknownMethod, update, peer_addr, &resp_buf);
+    const got = (try peer.recvFromTimeout(&recv_buf, transport.timeoutMs(2000))).data;
+    try std.testing.expect(std.mem.startsWith(u8, got, "SIP/2.0 501 "));
+    try std.testing.expect(std.mem.find(u8, got, "CSeq: 3 UPDATE\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, got, "branch=z9hG4bKupd\r\n") != null);
+
+    try registerUser(&server, "bob", peer_addr, &resp_buf);
+    for (0..2) |_| _ = try peer.recvFromTimeout(&recv_buf, transport.timeoutMs(2000));
+    try inviteHandshake(&server, "rr-1", "z9hG4bKrr", test_alice_addr, true, &resp_buf, &fwd_buf);
+    const invite = (try peer.recvFromTimeout(&recv_buf, transport.timeoutMs(2000))).data;
+    try std.testing.expect(std.mem.find(u8, invite, "\r\nRecord-Route: <sip:127.0.0.1:0;lr>\r\n") != null);
 }
 
 test "e2e OPTIONS to a registered user is answered and not forwarded" {

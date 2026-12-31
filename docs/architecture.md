@@ -59,6 +59,9 @@ transactions afterwards.
 An INVITE for a known call is either a re-INVITE or a duplicate. Duplicates
 are absorbed silently: nothing is forwarded or re-challenged.
 
+Forwarded INVITEs carry `Record-Route`, so user agents send ACK, BYE and
+re-INVITE through the PBX. A request with an unsupported method gets 501.
+
 ## Re-INVITE (`forwardReinvite`)
 
 Accepted only when the call is established, the CSeq is higher than the last

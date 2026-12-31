@@ -9,6 +9,9 @@ zig build test          # unit and in-process end-to-end tests
 ./interop.sh -k s4      # select by name
 ```
 
+The `pjsua_*` scenarios are skipped when `pjsua` (from pjproject) is not on the
+`PATH`.
+
 `interop.sh` passes extra arguments to pytest; `cd interop && uv run pytest
 [--run-slow]` works too. Logs are written to `interop/logs/<timestamp>/`, with
 `interop/logs/latest` pointing at the newest run.
@@ -29,6 +32,9 @@ zig build test          # unit and in-process end-to-end tests
 | `s9_rtp_relay` | RTP relayed intact in both directions |
 | `s10_reinvite` | caller moves its media port mid-call |
 | `callee_bye`, `callee_bye_rejected` | callee hangs up; caller answers 200 or 403 |
+| `pjsua_callee` | a real user agent answers and its RTP arrives through the relay |
+| `pjsua_to_pjsua` | two real user agents; hang-up from either side goes through the PBX |
+| `pjsua_cancel` | a real caller cancels while the callee rings |
 | `garbage_datagrams_ignored` | malformed input does not disturb the PBX |
 | `no_errors` | the PBX logged no errors during the run |
 

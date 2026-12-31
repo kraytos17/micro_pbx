@@ -34,14 +34,7 @@ Each is done when a test covers it.
 
 ## Next
 
-### 1. pjsua interop
-Add a real user agent alongside SIPp, for real SDP negotiation, RTP and
-ACK/CANCEL timing. Start with one scenario: a registered pjsua receives a call.
-
-Likely to be exposed [not yet tested]: dropped headers on forwarded requests,
-missing `To` tags on PBX responses, and unrewritten early media.
-
-### 2. Operations
+### 1. Operations
 - Configurable bind address, port and **advertised address** (replacing the
   hardcoded `127.0.0.1`). Required for any use beyond loopback.
 - Graceful shutdown on SIGTERM.

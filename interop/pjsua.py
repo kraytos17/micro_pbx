@@ -1,0 +1,67 @@
+"""Runs a pjsua user agent against the PBX for the interop suite."""
+
+import shutil
+import subprocess
+import time
+from contextlib import contextmanager
+
+import pytest
+
+needs_pjsua = pytest.mark.skipif(shutil.which("pjsua") is None, reason="pjsua not installed")
+
+
+class Pjsua:
+    def __init__(self, proc, log_path):
+        self.proc = proc
+        self.log_path = log_path
+
+    def wait_for(self, needle, timeout=10):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if (self.log_path.exists()
+                    and needle in self.log_path.read_text(errors="replace")):
+                return
+            assert self.proc.poll() is None, f"pjsua exited, see {self.log_path}"
+            time.sleep(0.1)
+        raise AssertionError(f"no '{needle}' in {self.log_path}")
+
+    def command(self, line):
+        self.proc.stdin.write(f"{line}\n".encode())
+        self.proc.stdin.flush()
+
+    def hang_up(self):
+        self.command("h")
+
+
+@contextmanager
+def pjsua(logs_dir, name, user, password, port, rtp_port, *extra):
+    """Start a registered pjsua on loopback; always quit and reaped.
+
+    One codec only, so pjsua sends no follow-up UPDATE to lock it.
+    """
+    log_path = logs_dir / f"{name}.log"
+    # pjsua buffers --log-file until exit; line-buffered stdout is live.
+    cmd = [
+        "stdbuf", "-oL", "pjsua", "--null-audio", "--no-tcp", "--no-vad",
+        "--use-timer=0",
+        f"--local-port={port}", f"--rtp-port={rtp_port}",
+        "--ip-addr=127.0.0.1", "--bound-addr=127.0.0.1",
+        f"--id=sip:{user}@127.0.0.1", "--registrar=sip:127.0.0.1:5060",
+        "--realm=*", f"--username={user}", f"--password={password}",
+        "--dis-codec=*", "--add-codec=pcmu",
+        "--no-color", "--app-log-level=4", *extra,
+    ]
+    with open(log_path, "wb") as out:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=out,
+                                stderr=subprocess.STDOUT)
+    agent = Pjsua(proc, log_path)
+    try:
+        yield agent
+    finally:
+        if proc.poll() is None:
+            agent.command("q")
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()

@@ -36,6 +36,7 @@ from invite import (
     rtp_packet,
     sdp_media_port,
 )
+from pjsua import needs_pjsua, pjsua
 from register import (
     RegisterError,
     bare_register_status,
@@ -360,6 +361,75 @@ def test_s8_timer_b(pbx, logs_dir):
                 f"want 408 after Timer B, got: {msg.split(chr(13))[0]}")
         finally:
             dlg.close()
+
+
+@needs_pjsua
+def test_pjsua_callee(pbx, logs_dir):
+    """A real user agent registers, answers a call and receives relayed RTP."""
+    call_id = f"pypj-{os.urandom(4).hex()}"
+    with pjsua(logs_dir, "pj-callee-bob", "bob", "bobpass", UAS_PORT, 4000,
+               "--auto-answer=200") as bob:
+        bob.wait_for("registration success")
+        dlg = Dialog("alice", "alicepass", UAC_PORT)
+        media = MediaSocket(20000)
+        try:
+            to_tag, _ = dlg.invite("bob", call_id, "pyalice1")
+            with expect_log_growth(logs_dir, f"call {call_id} established"):
+                dlg.ack("bob", call_id, "pyalice1", to_tag, 2)
+                bob.wait_for("state changed to CONFIRMED")
+            # pjsua sends audio on its own; it must arrive via the relay.
+            assert media.recv(), "no RTP from pjsua through the relay"
+            with expect_log_growth(logs_dir, f"call {call_id} removed"):
+                dlg.bye("bob", call_id, 3, "pyalice1", to_tag)
+                bob.wait_for("DISCONNECTED")
+                time.sleep(0.5)
+        finally:
+            media.close()
+            dlg.close()
+
+
+@needs_pjsua
+@pytest.mark.parametrize("hangs_up", ["caller", "callee"])
+def test_pjsua_to_pjsua(pbx, logs_dir, hangs_up):
+    """Two real user agents, no outbound proxy: in-dialog requests reach the
+    PBX only because it Record-Routes."""
+    with pjsua(logs_dir, f"pj2-{hangs_up}-bob", "bob", "bobpass", UAS_PORT,
+               4000, "--auto-answer=200") as bob:
+        bob.wait_for("registration success")
+        with (
+            expect_log_growth(logs_dir, "removed on BYE response"),
+            expect_log_growth(logs_dir, "established"),
+            expect_log_growth(logs_dir, "Forwarding from caller to callee"),
+            expect_log_growth(logs_dir, "Forwarding from callee to caller"),
+            pjsua(logs_dir, f"pj2-{hangs_up}-alice", "alice", "alicepass",
+                  UAC_PORT, 20000,
+                  f"sip:bob@{PBX_HOST}:{PBX_PORT}") as alice,
+        ):
+            alice.wait_for("state changed to CONFIRMED")
+            bob.wait_for("state changed to CONFIRMED")
+            time.sleep(1)  # let media flow both ways
+            (alice if hangs_up == "caller" else bob).hang_up()
+            alice.wait_for("DISCONNECTED")
+            bob.wait_for("DISCONNECTED")
+            time.sleep(0.5)
+
+
+@needs_pjsua
+def test_pjsua_cancel(pbx, logs_dir):
+    """The caller gives up while a real callee is still ringing."""
+    with pjsua(logs_dir, "pj3-bob", "bob", "bobpass", UAS_PORT, 4000,
+               "--auto-answer=180") as bob:
+        bob.wait_for("registration success")
+        with (
+            expect_log_growth(logs_dir, "terminated (487)"),
+            pjsua(logs_dir, "pj3-alice", "alice", "alicepass", UAC_PORT,
+                  20000, f"sip:bob@{PBX_HOST}:{PBX_PORT}") as alice,
+        ):
+            alice.wait_for("state changed to EARLY")
+            alice.hang_up()
+            alice.wait_for("DISCONNECTED")
+            bob.wait_for("DISCONNECTED")
+            time.sleep(0.5)
 
 
 # Must stay last: asserts the whole run left no error-level PBX log behind

@@ -368,6 +368,12 @@ pub fn buildForwardedRequest(
     try emit(&w, "Via: {s} {d}.{d}.{d}.{d}:{d};branch={s}\r\n", .{ via_proto, pbx_addr.ip4.bytes[0], pbx_addr.ip4.bytes[1], pbx_addr.ip4.bytes[2], pbx_addr.ip4.bytes[3], pbx_addr.ip4.port, branch });
 
     try emit(&w, "Via: {s}\r\n", .{req.via});
+    // Keeps ACK, BYE and re-INVITE coming through the PBX.
+    if (req.method == .INVITE) {
+        const ip = pbx_addr.ip4.bytes;
+        try emit(&w, "Record-Route: <sip:{d}.{d}.{d}.{d}:{d};lr>\r\n", .{ ip[0], ip[1], ip[2], ip[3], pbx_addr.ip4.port });
+    }
+
     const max_forwards = req.max_forwards orelse 70;
     if (max_forwards == 0) return error.MaxForwardsExceeded;
 
@@ -388,6 +394,29 @@ pub fn buildForwardedRequest(
     if (req.body.len > 0) {
         w.writeAll(req.body) catch return error.BufferTooSmall;
     }
+    return w.buffered();
+}
+
+/// Renders 501 for a request the parser rejected for its method, echoing the
+/// headers a response needs from `raw`. Returns a slice of `buf`.
+pub fn buildNotImplemented(raw: []const u8, buf: []u8) ![]u8 {
+    const echoed = [_][]const u8{ "via", "v", "from", "f", "to", "t", "call-id", "i", "cseq" };
+    var w = std.Io.Writer.fixed(buf);
+    try emit(&w, "SIP/2.0 501 Not Implemented\r\n", .{});
+    var lines = std.mem.splitSequence(u8, raw[0 .. std.mem.find(u8, raw, "\r\n\r\n") orelse raw.len], "\r\n");
+    _ = lines.next();
+    while (lines.next()) |line| {
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " ");
+        for (echoed) |wanted| {
+            if (std.ascii.eqlIgnoreCase(name, wanted)) {
+                try emit(&w, "{s}\r\n", .{line});
+                break;
+            }
+        }
+    }
+
+    try emit(&w, "Content-Length: 0\r\n\r\n", .{});
     return w.buffered();
 }
 
