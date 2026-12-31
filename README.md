@@ -80,7 +80,8 @@ flowchart LR
 | [Transaction timers](docs/timers.md) | understand retransmission and expiry |
 | [Testing](docs/testing-discipline.md) | run, understand or add tests |
 | [SIPp quirks](docs/sipp-quirks.md) | debug a scenario that behaves unexpectedly |
-| [Manual testing](docs/manual-testing.md) | try it with two baresip clients |
+| [Test on one laptop](docs/local-testing.md) | make a call between two clients on your own machine |
+| [Manual testing](docs/manual-testing.md) | try it with phones or baresip |
 | [Roadmap](docs/roadmap.md) | see limitations, open bugs and what is next |
 
 ## License

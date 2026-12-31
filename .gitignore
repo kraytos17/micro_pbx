@@ -8,3 +8,4 @@ __pycache__/
 *.pyc
 users.conf
 phones.log
+registrations.txt

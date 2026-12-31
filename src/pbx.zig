@@ -145,15 +145,12 @@ pub const Pbx = struct {
                 log.err("recvFrom error: {}", .{err});
                 continue;
             };
-
-            log.debug("--- Received {} bytes ---", .{result.data.len});
             const message = parser.parse(result.data) catch |err| {
                 self.onUnparsed(err, result.data, result.from, &resp_buf);
                 continue;
             };
             switch (message) {
                 .request => |req| {
-                    log.debug("SIP REQUEST: {s} to {s}", .{ req.method.toSlice(), req.request_uri });
                     log.info("{s} {s} call-id={s}", .{ req.method.toSlice(), req.request_uri, req.call_id });
                     switch (req.method) {
                         .REGISTER => self.onRegister(req, result.from, &resp_buf) catch |err| {
@@ -935,7 +932,6 @@ pub const Pbx = struct {
         from: std.Io.net.IpAddress,
         fwd_buf: []u8,
     ) void {
-        log.debug("SIP RESPONSE: {} {s}", .{ resp.status_code, resp.reason_phrase });
         // CANCEL and MESSAGE were already answered directly to their sender.
         if (resp.cseq_method == .CANCEL) {
             // Any final answer ends the resending.

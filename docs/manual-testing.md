@@ -1,4 +1,17 @@
-# Manual testing with baresip
+# Manual testing
+
+## Two phones on the LAN
+
+```sh
+./phone-test.sh
+```
+
+The script opens UDP 5060 and 10000–60000 to your subnet in `ufw` (it asks for
+your `sudo` password), prints the phone settings and a checklist, and runs the
+PBX. It removes the rules it added when it exits. If it is killed with
+`kill -9`, remove them yourself (`sudo ufw status numbered`).
+
+## With baresip
 
 This exercises a call between two real clients.
 
