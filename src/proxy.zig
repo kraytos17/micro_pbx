@@ -13,7 +13,8 @@ const transport = @import("transport.zig");
 const log = std.log.scoped(.proxy);
 
 /// Answers a MESSAGE with 200 and forwards it to the registered destination,
-/// or replies 404/483. The 200 means "accepted", not "delivered".
+/// or replies 404/483. The 200 means "accepted", not "delivered". The caller
+/// authenticates first. Returns the response sent, a slice of `resp_buf`.
 pub fn handleMessage(
     req: msg.Request,
     from_addr: std.Io.net.IpAddress,
@@ -23,18 +24,33 @@ pub fn handleMessage(
     branch: []const u8,
     resp_buf: []u8,
     fwd_buf: []u8,
-) !void {
+) ![]u8 {
     if ((req.max_forwards orelse 70) == 0) {
-        return sendResponse(socket, from_addr, resp_buf, 483, "Too Many Hops", req);
+        return reply(socket, from_addr, resp_buf, 483, "Too Many Hops", req);
     }
 
     const contact = registrar.lookup(extractUri(req.request_uri)) orelse
-        return sendResponse(socket, from_addr, resp_buf, 404, "Not Found", req);
+        return reply(socket, from_addr, resp_buf, 404, "Not Found", req);
 
     // Build before answering: a message too big to forward must not get a 200.
     const forwarded = try buildForwardedRequest(req, pbx_addr, branch, fwd_buf);
-    try sendResponse(socket, from_addr, resp_buf, 200, "OK", req);
+    const response = try reply(socket, from_addr, resp_buf, 200, "OK", req);
     try socket.sendTo(forwarded, contact.address);
+    return response;
+}
+
+/// Sends a bodiless response and returns it for caching.
+fn reply(socket: *transport.UdpSocket, to: std.Io.net.IpAddress, buf: []u8, status: u16, reason: []const u8, req: msg.Request) ![]u8 {
+    const response = try buildResponse(buf, status, reason, req, null);
+    try socket.sendTo(response, to);
+    return response;
+}
+
+/// Reports whether the From header names `username`.
+pub fn isFromUser(req: msg.Request, username: []const u8) bool {
+    var uri = std.mem.splitScalar(u8, extractUri(req.from), ';');
+    const user = reg.extractUsername(uri.first()) orelse return false;
+    return std.mem.eql(u8, user, username);
 }
 
 /// Answers OPTIONS with 200 if the target is registered, else 404.
@@ -78,12 +94,13 @@ pub fn handleBye(
     pbx_addr: std.Io.net.IpAddress,
     branch: []const u8,
     fwd_buf: []u8,
-) !void {
+) !std.Io.net.IpAddress {
     const dest_aor = extractUri(req.request_uri);
     const contact = registrar.lookup(dest_aor);
     const actual_dest = if (contact) |c| c.address else dest_addr;
     const forwarded = try buildForwardedRequest(req, pbx_addr, branch, fwd_buf);
     try socket.sendTo(forwarded, actual_dest);
+    return actual_dest;
 }
 
 /// Answers the caller's CANCEL with 200 and sends a CANCEL to the callee

@@ -28,10 +28,7 @@ Limitations and open work. Last reviewed 2026-12-31.
 
 Each is done when a test covers it.
 
-- A response with no matching dialog is sent back to whoever sent it.
-- INVITE does not tie the `From` header to the authenticated user.
-- MESSAGE is unauthenticated.
-- Responses are accepted from any source address.
+None known.
 
 ## Next
 

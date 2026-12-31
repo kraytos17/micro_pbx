@@ -190,6 +190,10 @@ pub const Pbx = struct {
     /// Answers requests with an unsupported method with 501; other
     /// unparsable datagrams are only logged.
     fn onUnparsed(self: *Pbx, err: anyerror, data: []const u8, from: std.Io.net.IpAddress, resp_buf: []u8) void {
+        // Bare line breaks are NAT keep-alives.
+        for (data) |c| {
+            if (c != '\r' and c != '\n') break;
+        } else return;
         if (err != error.UnknownMethod or std.mem.startsWith(u8, data, "SIP/")) {
             log.warn("parse error: {}", .{err});
             return;
@@ -259,6 +263,8 @@ pub const Pbx = struct {
         for (expired.items) |id| {
             self.onInviteTimeout(id.branch);
         }
+
+        self.reapUnansweredByes(now_ms);
         self.txn_layer.sweepTerminated() catch |err| {
             log.err("sweepTerminated failed: {}", .{err});
         };
@@ -289,6 +295,18 @@ pub const Pbx = struct {
         } else {
             log.info("call {s} terminated (408 Request Timeout)", .{call_id});
             self.dropCall(call_id);
+        }
+    }
+
+    /// Drops dialogs whose BYE was never answered.
+    fn reapUnansweredByes(self: *Pbx, now_ms: i64) void {
+        var it = self.calls.iterator();
+        while (it.next()) |entry| {
+            const deadline = entry.value_ptr.call.bye_deadline_ms orelse continue;
+            if (now_ms < deadline) continue;
+            log.info("call {s} removed, BYE unanswered", .{entry.key_ptr.*});
+            self.dropCall(entry.key_ptr.*);
+            it = self.calls.iterator();
         }
     }
 
@@ -366,21 +384,22 @@ pub const Pbx = struct {
         }
     }
 
-    /// Caches a final error response under the caller's branch for
-    /// retransmit replay. Failures are only logged.
-    fn cacheErrorResponse(
+    /// Caches a final response under the request's branch for retransmit
+    /// replay. Failures are only logged.
+    fn cacheResponse(
         self: *Pbx,
         branch: []const u8,
         method: msg.Method,
         data: []u8,
         to: std.Io.net.IpAddress,
     ) void {
+        // A full table is expected under load; the response already went out.
         self.txn_layer.createNonInviteTransaction(branch, method, data, to) catch |err| {
-            log.err("error-cache create failed: {}", .{err});
+            log.warn("dropped cache entry: {}", .{err});
             return;
         };
         self.txn_layer.storeResponse(branch, method, data) catch |err| {
-            log.err("error-cache store failed: {}", .{err});
+            log.warn("dropped cached response: {}", .{err});
         };
     }
 
@@ -433,17 +452,20 @@ pub const Pbx = struct {
             };
 
             log.debug("INVITE {s} authenticated as {s}", .{ req.request_uri, username });
+            if (!proxy.isFromUser(req, username)) {
+                log.warn("INVITE from {s} refused for user {s}", .{ req.from, username });
+                const forbidden = try proxy.buildResponse(resp_buf, 403, "Forbidden", req, null);
+                try self.socket.sendTo(forbidden, from);
+                self.cacheResponse(req.via_branch, .INVITE, forbidden, from);
+                return;
+            }
+
             const dest_aor = proxy.extractUri(req.request_uri);
             const contact = self.reg.lookup(dest_aor) orelse {
                 log.warn("INVITE {s} not found, sending 404", .{dest_aor});
                 const response_404 = try proxy.buildResponse(resp_buf, 404, "Not Found", req, null);
                 try self.socket.sendTo(response_404, from);
-                // If the entry cannot be created, storeResponse is a no-op.
-                self.txn_layer.createNonInviteTransaction(req.via_branch, .INVITE, response_404, from) catch |err| {
-                    log.warn("dropped 404 cache entry under load: {}", .{err});
-                };
-
-                try self.txn_layer.storeResponse(req.via_branch, .INVITE, response_404);
+                self.cacheResponse(req.via_branch, .INVITE, response_404, from);
                 return;
             };
             if (dlg_ptr == null and self.calls.count() >= call.max_dialogs) {
@@ -714,9 +736,14 @@ pub const Pbx = struct {
 
             call_ctx.state = .terminated;
             log.info("call {s} terminated (BYE)", .{req.call_id});
-            proxy.handleBye(req, dest_addr, &self.reg, &self.socket, self.pbx_addr, branch, fwd_buf) catch |err| {
+            if (proxy.handleBye(req, dest_addr, &self.reg, &self.socket, self.pbx_addr, branch, fwd_buf)) |sent_to| {
+                call_ctx.bye_peer = sent_to;
+            } else |err| {
                 log.err("handleBye error: {}", .{err});
-            };
+            }
+            if (call_ctx.bye_deadline_ms == null) {
+                call_ctx.bye_deadline_ms = std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds() + txn.timer_f_ms;
+            }
 
             dlg.invite_txn = null;
             // The dialog stays until the BYE response, so that it can be routed.
@@ -726,7 +753,7 @@ pub const Pbx = struct {
         }
     }
 
-    /// Answers a MESSAGE and forwards it to the target.
+    /// Authenticates a MESSAGE, answers it and forwards it to the target.
     fn onMessage(
         self: *Pbx,
         req: msg.Request,
@@ -734,9 +761,22 @@ pub const Pbx = struct {
         resp_buf: []u8,
         fwd_buf: []u8,
     ) !void {
+        // A retransmit carries a consumed nonce: replay the answer.
+        if (self.txn_layer.getTransaction(req.via_branch, .MESSAGE)) |sent| {
+            if (sent.response_buf) |cached| return self.socket.sendTo(cached, from);
+        }
+        const username = self.auth.verifyRequest(req) catch |err| {
+            return proxy.sendUnauthorized(&self.socket, from, &self.auth, resp_buf, req, err == error.StaleNonce);
+        };
+        if (!proxy.isFromUser(req, username)) {
+            log.warn("MESSAGE from {s} refused for user {s}", .{ req.from, username });
+            return proxy.sendResponse(&self.socket, from, resp_buf, 403, "Forbidden", req);
+        }
+
         var branch_buf: [32]u8 = undefined;
         const branch = proxy.generateBranch(&branch_buf, self.io);
-        try proxy.handleMessage(req, from, &self.reg, &self.socket, self.pbx_addr, branch, resp_buf, fwd_buf);
+        const response = try proxy.handleMessage(req, from, &self.reg, &self.socket, self.pbx_addr, branch, resp_buf, fwd_buf);
+        self.cacheResponse(req.via_branch, .MESSAGE, response, from);
     }
 
     /// Answers an OPTIONS locally.
@@ -805,7 +845,7 @@ pub const Pbx = struct {
         dlg.completeInviteTxn(std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds());
         // Lets a retransmitted caller INVITE replay instead of re-forwarding.
         if (resp.via_branch2.len > 0) {
-            self.cacheErrorResponse(resp.via_branch2, resp.cseq_method, data, dest_addr);
+            self.cacheResponse(resp.via_branch2, resp.cseq_method, data, dest_addr);
         }
         self.dropCall(resp.call_id);
     }
@@ -865,16 +905,22 @@ pub const Pbx = struct {
             log.debug("dropping downstream MESSAGE response {d}", .{resp.status_code});
             return;
         }
+
+        const found = self.calls.getPtr(resp.call_id);
+        if (found) |dlg| {
+            if (!dlg.call.expectsResponseFrom(from)) {
+                log.warn("response for call {s} from stranger {f}, dropping", .{ resp.call_id, from });
+                return;
+            }
+        }
         // ACKed hop by hop, dialog or not.
         if (resp.cseq_method == .INVITE and resp.status_code >= 300) {
             self.ackFailedInvite(resp, from, fwd_buf);
-            // Already relayed; forwarding would bounce it back to the callee.
-            if (!self.calls.contains(resp.call_id)) return;
         }
-
-        const dest_addr = if (self.calls.get(resp.call_id)) |c| c.call.caller_addr else from;
-        if (self.calls.getPtr(resp.call_id)) |dlg| {
+        // Without a dialog there is nowhere to relay it.
+        if (found) |dlg| {
             const call_ctx = &dlg.call;
+            const dest_addr = call_ctx.caller_addr;
             if (resp.cseq_method == .INVITE) {
                 if (call_ctx.reinvite) |*r| {
                     if (std.mem.eql(u8, r.branch, resp.via_branch)) {
@@ -948,10 +994,6 @@ pub const Pbx = struct {
                     }
                 },
             }
-        } else {
-            proxy.handleResponse(resp, dest_addr, from, &self.socket, data, &self.rtp_sessions, self.advertisedIp(), self.allocator, fwd_buf) catch |err| {
-                log.err("handleResponse no-ctx: {}", .{err});
-            };
         }
     }
 };
@@ -2210,16 +2252,21 @@ test "e2e MESSAGE forwards the request and absorbs the callee's response" {
     var fwd_buf: [4096]u8 = undefined;
     try server.reg.register("sip:bob@127.0.0.1:5060", bob_addr, 3600, "bobreg", 1);
 
-    const req = try parseRequest("MESSAGE sip:bob@127.0.0.1:5060 SIP/2.0\r\n" ++
+    const nonce = try server.auth.issueNonce();
+    const credentials = try auth.clientResponse(std.testing.allocator, "alice", "alicepass", nonce[0..], "MESSAGE", "sip:bob@127.0.0.1:5060");
+    defer std.testing.allocator.free(credentials);
+    var raw: [1024]u8 = undefined;
+    const req = try parseRequest(try std.fmt.bufPrint(&raw, "MESSAGE sip:bob@127.0.0.1:5060 SIP/2.0\r\n" ++
         "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKim\r\n" ++
         "From: <sip:alice@127.0.0.1:5060>;tag=a\r\n" ++
         "To: <sip:bob@127.0.0.1:5060>\r\n" ++
         "Call-ID: im-1\r\n" ++
         "CSeq: 1 MESSAGE\r\n" ++
         "Content-Type: text/plain\r\n" ++
+        "Authorization: {s}\r\n" ++
         "Content-Length: 5\r\n" ++
         "\r\n" ++
-        "hello");
+        "hello", .{credentials}));
     try server.onMessage(req, alice_addr, &resp_buf, &fwd_buf);
 
     var recv_buf: [4096]u8 = undefined;
@@ -2686,6 +2733,109 @@ test "e2e REGISTER for another user's address gets 403" {
         try std.testing.expect(std.mem.startsWith(u8, try p.atAlice(), "SIP/2.0 403 "));
         try std.testing.expect(call.addressEqual(p.server.reg.lookup("sip:bob").?.address, p.bob_addr));
     }
+}
+
+test "e2e unanswered BYE frees the dialog after Timer F" {
+    var p: Peers = undefined;
+    try p.init("c-gone");
+    defer p.deinit();
+
+    try p.reply("200 OK", "c-gone", 1, test_answer_sdp);
+    _ = try p.atAlice();
+    const bye = try parseRequest("BYE sip:bob@127.0.0.1:5060 SIP/2.0\r\n" ++
+        "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKgone\r\n" ++
+        "From: <sip:alice@127.0.0.1:5060>;tag=aliceTag\r\n" ++
+        "To: <sip:bob@127.0.0.1:5060>;tag=bobTag\r\n" ++
+        "Call-ID: c-gone\r\n" ++
+        "CSeq: 2 BYE\r\n" ++
+        "Content-Length: 0\r\n\r\n");
+    try p.server.onBye(bye, p.alice_addr, &p.fwd_buf);
+    p.server.handleTimeout();
+    try std.testing.expect(p.server.calls.contains("c-gone"));
+
+    p.server.calls.getPtr("c-gone").?.call.bye_deadline_ms = 0;
+    p.server.handleTimeout();
+    try std.testing.expect(!p.server.calls.contains("c-gone"));
+}
+
+test "e2e responses from strangers or without a dialog are not relayed" {
+    var p: Peers = undefined;
+    try p.init("c-stray");
+    defer p.deinit();
+
+    const template = "SIP/2.0 486 Busy Here\r\n" ++
+        "Via: SIP/2.0/UDP 127.0.0.1:5060;branch={s}\r\n" ++
+        "From: <sip:alice@127.0.0.1:5060>;tag=aliceTag\r\n" ++
+        "To: <sip:bob@127.0.0.1:5060>;tag=bobTag\r\n" ++
+        "Call-ID: {s}\r\n" ++
+        "CSeq: 1 INVITE\r\n" ++
+        "Content-Length: 0\r\n\r\n";
+    var raw: [512]u8 = undefined;
+    const branch = p.server.calls.get("c-stray").?.call.invite_branch.?;
+    try deliverResponse(&p.server, try std.fmt.bufPrint(&raw, template, .{ branch, "c-stray" }), test_alice_addr, &p.fwd_buf);
+    try std.testing.expect(p.server.calls.get("c-stray").?.call.state == .proceeding);
+    try Peers.expectSilence(&p.alice);
+
+    try deliverResponse(&p.server, "SIP/2.0 200 OK\r\n" ++
+        "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKnone\r\n" ++
+        "From: <sip:alice@127.0.0.1>;tag=a\r\n" ++
+        "To: <sip:bob@127.0.0.1>;tag=b\r\n" ++
+        "Call-ID: nobody\r\n" ++
+        "CSeq: 1 BYE\r\n" ++
+        "Content-Length: 0\r\n\r\n", p.bob_addr, &p.fwd_buf);
+    try Peers.expectSilence(&p.bob);
+}
+
+/// An INVITE or MESSAGE from alice's account claiming to be `from_user`.
+fn authedRequest(server: *Pbx, buf: []u8, method: []const u8, from_user: []const u8) !msg.Request {
+    const nonce = try server.auth.issueNonce();
+    const value = try auth.clientResponse(std.testing.allocator, "alice", "alicepass", nonce[0..], method, "sip:bob@127.0.0.1:5060");
+    defer std.testing.allocator.free(value);
+    return parseRequest(try std.fmt.bufPrint(buf, "{s} sip:bob@127.0.0.1:5060 SIP/2.0\r\n" ++
+        "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK{s}{s}\r\n" ++
+        "From: <sip:{s}@127.0.0.1:5060>;tag=a\r\n" ++
+        "To: <sip:bob@127.0.0.1:5060>\r\n" ++
+        "Call-ID: who-{s}\r\n" ++
+        "CSeq: 1 {s}\r\n" ++
+        "Authorization: {s}\r\n" ++
+        "Content-Length: 0\r\n\r\n", .{ method, method, from_user, from_user, method, method, value }));
+}
+
+test "e2e From must name the authenticated user" {
+    var p: Peers = undefined;
+    try p.init("c-from");
+    defer p.deinit();
+
+    var raw: [1024]u8 = undefined;
+    try p.server.onInvite(try authedRequest(&p.server, &raw, "INVITE", "bob"), p.alice_addr, &p.resp_buf, &p.fwd_buf);
+    try std.testing.expect(std.mem.startsWith(u8, try p.atAlice(), "SIP/2.0 403 "));
+    try p.server.onMessage(try authedRequest(&p.server, &raw, "MESSAGE", "bob"), p.alice_addr, &p.resp_buf, &p.fwd_buf);
+    try std.testing.expect(std.mem.startsWith(u8, try p.atAlice(), "SIP/2.0 403 "));
+    try Peers.expectSilence(&p.bob);
+}
+
+test "e2e MESSAGE retransmit replays the answer without redelivering" {
+    var p: Peers = undefined;
+    try p.init("c-again");
+    defer p.deinit();
+
+    var raw: [1024]u8 = undefined;
+    const req = try authedRequest(&p.server, &raw, "MESSAGE", "alice");
+    for (0..2) |_| {
+        try p.server.onMessage(req, p.alice_addr, &p.resp_buf, &p.fwd_buf);
+        try std.testing.expect(std.mem.startsWith(u8, try p.atAlice(), "SIP/2.0 200 "));
+    }
+    _ = try p.atBob();
+    try Peers.expectSilence(&p.bob);
+}
+
+test "keep-alive datagrams are not answered" {
+    var p: Peers = undefined;
+    try p.init("c-ka");
+    defer p.deinit();
+
+    p.server.onUnparsed(error.MalformedStartLine, "\r\n", p.alice_addr, &p.resp_buf);
+    try Peers.expectSilence(&p.alice);
 }
 
 // Allocation baselines print per-op heap traffic. They count over

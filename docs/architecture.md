@@ -77,8 +77,10 @@ call as it was, and the sender's ACK for the failure is absorbed.
 ## MESSAGE and OPTIONS
 
 OPTIONS is answered by the PBX (200 if the target is registered, else 404) and
-never forwarded. MESSAGE gets an immediate 200 and is forwarded with a new
-`Via`; the callee's response is dropped.
+never forwarded. MESSAGE is challenged like INVITE, then gets a 200 and is
+forwarded with a new `Via`; the callee's response is dropped. The PBX's answer
+is cached, so a retransmit (whose nonce is already used) is not challenged or
+delivered again.
 
 ## Responses (`handleResponse`)
 
@@ -94,8 +96,8 @@ never forwarded. MESSAGE gets an immediate 200 and is forwarded with a new
   dialog removed.
 - Responses to BYE travel back to whichever side sent it (`responseDest`), and
   the dialog is removed.
-- A response with no matching dialog is sent back to its source address
-  (see [roadmap.md](roadmap.md)).
+- A response with no matching dialog, or from an address that is not part of the
+  dialog, is dropped.
 
 Relayed responses have the top `Via` value removed, including from a
 comma-folded `Via` line (`stripTopVia`).
@@ -109,7 +111,8 @@ These are not challenged; the source address identifies the sender.
   established and opens the relay sockets.
 - **BYE** is accepted from either party. It is forwarded to the registered
   contact of the Request-URI, falling back to the other leg. Media stops at
-  once, but the dialog stays until the response arrives so it can be routed.
+  once, but the dialog stays until the response arrives so it can be routed, or
+  for 32s if none does.
 - **CANCEL** is accepted from the caller while the call is proceeding or
   ringing. The caller gets 200 and the callee a CANCEL on the INVITE's branch.
 

@@ -4,8 +4,10 @@ SIP digest authentication (RFC 3261, `qop=auth`) in `src/auth.zig`.
 
 ## What is protected
 
-- **REGISTER and INVITE** must answer a 401 challenge. A user may register only
-  their own address (403 otherwise).
+- **REGISTER, INVITE and MESSAGE** must answer a 401 challenge. A user may
+  register only their own address, and the `From` of a call or message must name
+  the authenticated user (403 otherwise).
+- **Responses** to a dialog are accepted only from its two parties.
 - **Stored credentials** are HA1 hashes of `user:realm:password`; passwords are
   not kept after loading. A leaked table still lets its holder authenticate,
   since HA1 is all digest needs.
@@ -28,10 +30,7 @@ MD5 is used because SIP clients expect it.
   come from the caller; BYE and re-INVITE from either party; ACK from the caller,
   or from the callee for its own re-INVITE. UDP
   source addresses can be spoofed.
-- **Responses** are not checked for their source address.
-- **Identity on calls:** the `From` header of an INVITE is not tied to the
-  authenticated user.
-- **MESSAGE and OPTIONS** are unauthenticated.
+- **OPTIONS** is unauthenticated.
 - **The digest `uri`** is not compared with the Request-URI.
 
 ## Credentials file

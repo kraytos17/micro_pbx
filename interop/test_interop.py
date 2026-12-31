@@ -43,6 +43,8 @@ from pjsua import needs_pjsua, pjsua
 from register import (
     RegisterError,
     bare_register_status,
+    digest_response,
+    parse_www_auth,
     register,
     replay_authorization,
 )
@@ -148,15 +150,26 @@ def test_large_message_arrives_whole(pbx, logs_dir):
         bob.bind((PBX_HOST, UAS_PORT))
         alice.bind((PBX_HOST, UAC_PORT))
         bob.settimeout(5)
-        alice.sendto(
-            b"MESSAGE sip:bob@127.0.0.1:5060 SIP/2.0\r\n"
-            b"Via: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bKbig\r\n"
-            b"From: <sip:alice@127.0.0.1>;tag=big\r\n"
-            b"To: <sip:bob@127.0.0.1>\r\n"
-            b"Call-ID: big-1\r\nCSeq: 1 MESSAGE\r\n"
-            b"Content-Type: text/plain\r\n"
-            b"Content-Length: %d\r\n\r\n%s" % (len(body), body),
-            (PBX_HOST, PBX_PORT))
+        alice.settimeout(5)
+        uri = "sip:bob@127.0.0.1:5060"
+
+        def send(cseq, authorization=b""):
+            alice.sendto(
+                b"MESSAGE %s SIP/2.0\r\n"
+                b"Via: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bKbig%d\r\n"
+                b"From: <sip:alice@127.0.0.1>;tag=big\r\n"
+                b"To: <sip:bob@127.0.0.1>\r\n"
+                b"Call-ID: big-1\r\nCSeq: %d MESSAGE\r\n"
+                b"%sContent-Type: text/plain\r\n"
+                b"Content-Length: %d\r\n\r\n%s"
+                % (uri.encode(), cseq, cseq, authorization, len(body), body),
+                (PBX_HOST, PBX_PORT))
+
+        send(1)
+        challenge = parse_www_auth(alice.recv(65535).decode())
+        auth = digest_response("alice", "alicepass", challenge["realm"],
+                               challenge["nonce"], "MESSAGE", uri, False)
+        send(2, f"Authorization: {auth}\r\n".encode())
         got = bob.recv(65535)
     finally:
         bob.close()
@@ -441,6 +454,20 @@ def test_pjsua_to_pjsua(pbx, logs_dir, hangs_up):
             alice.wait_for("DISCONNECTED")
             bob.wait_for("DISCONNECTED")
             time.sleep(0.5)
+
+
+@needs_pjsua
+def test_pjsua_message(pbx, logs_dir):
+    """A real client answers the MESSAGE challenge and the text arrives."""
+    with pjsua(logs_dir, "pj6-bob", "bob", "bobpass", UAS_PORT, 4000) as bob:
+        bob.wait_for("registration success")
+        with pjsua(logs_dir, "pj6-alice", "alice", "alicepass", UAC_PORT,
+                   20000) as alice:
+            alice.wait_for("registration success")
+            alice.command("i")
+            alice.command(f"sip:bob@{PBX_HOST}:{PBX_PORT}")
+            alice.command("hello from alice")
+            bob.wait_for("hello from alice")
 
 
 @needs_pjsua

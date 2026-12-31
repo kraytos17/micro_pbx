@@ -34,6 +34,7 @@ The `pjsua_*` scenarios are skipped when `pjsua` (from pjproject) is not on the
 | `callee_bye`, `callee_bye_rejected` | callee hangs up; caller answers 200 or 403 |
 | `pjsua_callee` | a real user agent answers and its RTP arrives through the relay |
 | `pjsua_to_pjsua` | two real user agents; hang-up from either side goes through the PBX |
+| `pjsua_message` | a real client logs in to send a MESSAGE and it arrives |
 | `pjsua_cancel` | a real caller cancels while the callee rings |
 | `pjsua_over_lan_address` | a call with `--bind` on the machine's LAN address |
 | `pjsua_callee_hold` | the callee holds and resumes |

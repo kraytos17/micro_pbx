@@ -63,6 +63,10 @@ pub const Call = struct {
     caller_to: ?[]u8 = null,
     /// Highest INVITE CSeq from the caller. Each side numbers its own requests.
     invite_cseq: u32 = 0,
+    /// Where the BYE was forwarded; its response may come from there.
+    bye_peer: ?std.Io.net.IpAddress = null,
+    /// When to drop the dialog if the BYE is never answered (ms).
+    bye_deadline_ms: ?i64 = null,
     /// Highest INVITE CSeq from the callee, or 0.
     callee_cseq: u32 = 0,
     reinvite: ?Reinvite = null,
@@ -75,6 +79,12 @@ pub const Call = struct {
     /// unauthenticated, so the source address identifies the sender.
     pub fn isCaller(self: *const Call, from: std.Io.net.IpAddress) bool {
         return addressEqual(from, self.caller_addr);
+    }
+
+    /// Reports whether a response from `from` belongs to this dialog.
+    pub fn expectsResponseFrom(self: *const Call, from: std.Io.net.IpAddress) bool {
+        if (self.bye_peer) |a| if (addressEqual(from, a)) return true;
+        return self.isParty(from);
     }
 
     /// Caller, or the callee at its registered or responding address.
@@ -176,6 +186,9 @@ pub fn nextDialogTimeout(dialogs: *std.StringHashMap(Dialog), now_ms: i64) i64 {
     var min_timeout: i64 = txn.timer_d_ms;
     var it = dialogs.iterator();
     while (it.next()) |entry| {
+        if (entry.value_ptr.call.bye_deadline_ms) |deadline| {
+            if (deadline - now_ms < min_timeout) min_timeout = deadline - now_ms;
+        }
         if (entry.value_ptr.invite_txn) |*t| {
             if (t.state == .terminated) continue;
             const fire_in = t.next_fire_at_ms - now_ms;
