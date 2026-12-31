@@ -21,6 +21,22 @@ pub const reg_sweep_interval_ms: i64 = 60_000;
 /// Maximum run-loop sleep (ms) while any RTP relay socket is open.
 pub const rtp_poll_interval_ms: i64 = 20;
 
+/// Network settings.
+pub const Config = struct {
+    port: u16 = 5060,
+    /// Local address for all sockets; all interfaces by default.
+    bind: [4]u8 = @splat(0),
+    /// Address peers are told to use; see `advertisedAddress`.
+    advertise: ?[4]u8 = null,
+
+    /// `advertise`, else a specific `bind` address, else loopback.
+    pub fn advertisedAddress(self: Config) [4]u8 {
+        if (self.advertise) |ip| return ip;
+        if (std.mem.allEqual(u8, &self.bind, 0)) return .{ 127, 0, 0, 1 };
+        return self.bind;
+    }
+};
+
 /// A running PBX server: owns all mutable state and the dispatch loop.
 pub const Pbx = struct {
     allocator: std.mem.Allocator,
@@ -37,26 +53,34 @@ pub const Pbx = struct {
     calls: std.StringHashMap(call.Dialog),
     /// Media relay sessions by Call-ID.
     rtp_sessions: rtp.Sessions,
-    /// The PBX's own address, written into forwarded requests.
+    /// Address written into Via, Record-Route and SDP.
     pbx_addr: std.Io.net.IpAddress,
+    /// Local address for the SIP and relay sockets.
+    bind_ip: [4]u8,
+    ip_text: [15]u8,
+    ip_text_len: u8,
     /// Reset every event-loop iteration; dupe anything that must outlive it.
     scratch: std.heap.ArenaAllocator,
     /// Time (ms) of the last registrar sweep.
     last_reg_sweep_ms: i64,
 
-    /// Binds the SIP socket on `port`, presizes the tables and seeds the
-    /// fallback users. The caller must `deinit` the result.
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, port: u16) !Pbx {
+    /// Binds the SIP socket and presizes the tables. No users exist until
+    /// added to `auth`. The caller must `deinit` the result.
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Config) !Pbx {
+        const ip = config.advertisedAddress();
         var self = Pbx{
             .allocator = allocator,
             .io = io,
-            .socket = try transport.UdpSocket.init(io, port),
+            .socket = try transport.UdpSocket.initOn(io, config.bind, config.port),
             .reg = registrar.Registrar.init(allocator, io),
             .auth = auth.Auth.init(allocator, io),
             .txn_layer = txn.TransactionLayer.init(allocator, io),
             .calls = std.StringHashMap(call.Dialog).init(allocator),
             .rtp_sessions = rtp.Sessions.init(allocator),
-            .pbx_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address{ .bytes = .{ 127, 0, 0, 1 }, .port = port } },
+            .pbx_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address{ .bytes = ip, .port = config.port } },
+            .bind_ip = config.bind,
+            .ip_text = undefined,
+            .ip_text_len = 0,
             .scratch = std.heap.ArenaAllocator.init(allocator),
             .last_reg_sweep_ms = 0,
         };
@@ -66,10 +90,8 @@ pub const Pbx = struct {
         try self.calls.ensureTotalCapacity(call.max_dialogs);
         try self.txn_layer.map.ensureTotalCapacity(txn.max_transactions);
         try self.auth.nonces.ensureTotalCapacity(auth.max_nonces);
-        // Fallbacks, overridden by users.conf; must match interop/register.py.
-        try self.auth.addUser("alice", "alicepass");
-        try self.auth.addUser("bob", "bobpass");
-        try self.auth.addUser("silent", "silentpass");
+        const text = try std.fmt.bufPrint(&self.ip_text, "{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] });
+        self.ip_text_len = @intCast(text.len);
         return self;
     }
 
@@ -422,6 +444,11 @@ pub const Pbx = struct {
         }
     }
 
+    /// The advertised IPv4 address as written into SDP.
+    fn advertisedIp(self: *const Pbx) []const u8 {
+        return self.ip_text[0..self.ip_text_len];
+    }
+
     /// Forwards a new INVITE: creates the RTP session, rewrites the SDP into
     /// `arena`, sends 100 and the forward, and records the dialog.
     fn forwardNewInvite(self: *Pbx, req: msg.Request, from: std.Io.net.IpAddress, contact: registrar.Contact, arena: std.mem.Allocator, resp_buf: []u8, fwd_buf: []u8) !void {
@@ -431,7 +458,7 @@ pub const Pbx = struct {
             if (std.mem.eql(u8, ct, "application/sdp") and req.body.len > 0) {
                 if (sdp.parseSdp(req.body)) |media| {
                     const session = try self.rtp_sessions.createSession(req.call_id, media.port, from, media.payload_type);
-                    invite_req.body = try sdp.rewriteSdp(req.body, "127.0.0.1", session.relay_callee_port, arena);
+                    invite_req.body = try sdp.rewriteSdp(req.body, self.advertisedIp(), session.relay_callee_port, arena);
                 } else |_| {
                     log.warn("could not parse caller SDP in INVITE", .{});
                 }
@@ -478,10 +505,10 @@ pub const Pbx = struct {
                 if (sdp.parseSdp(req.body)) |media| {
                     if (self.rtp_sessions.getSession(call_id)) |session| {
                         self.rtp_sessions.setCaller(call_id, from, media.port, media.payload_type);
-                        invite_req.body = try sdp.rewriteSdp(req.body, "127.0.0.1", session.relay_callee_port, arena);
+                        invite_req.body = try sdp.rewriteSdp(req.body, self.advertisedIp(), session.relay_callee_port, arena);
                     } else {
                         const session = try self.rtp_sessions.createSession(call_id, media.port, from, media.payload_type);
-                        invite_req.body = try sdp.rewriteSdp(req.body, "127.0.0.1", session.relay_callee_port, arena);
+                        invite_req.body = try sdp.rewriteSdp(req.body, self.advertisedIp(), session.relay_callee_port, arena);
                     }
                 } else |_| {
                     log.warn("could not parse caller SDP in re-INVITE", .{});
@@ -539,14 +566,14 @@ pub const Pbx = struct {
             if (self.rtp_sessions.getSession(req.call_id)) |session| {
                 // Open once: re-INVITE ACKs must not rebind held ports.
                 if (session.caller_sock == null) {
-                    if (transport.UdpSocket.init(self.io, session.relay_caller_port)) |sock| {
+                    if (transport.UdpSocket.initOn(self.io, self.bind_ip, session.relay_caller_port)) |sock| {
                         session.caller_sock = sock;
                     } else |err| {
                         log.err("caller relay socket failed: {}", .{err});
                     }
                 }
                 if (session.callee_sock == null) {
-                    if (transport.UdpSocket.init(self.io, session.relay_callee_port)) |sock| {
+                    if (transport.UdpSocket.initOn(self.io, self.bind_ip, session.relay_callee_port)) |sock| {
                         session.callee_sock = sock;
                     } else |err| {
                         log.err("callee relay socket failed: {}", .{err});
@@ -660,12 +687,13 @@ pub const Pbx = struct {
     /// Forwards a failed INVITE final, caches it for retransmit replay and
     /// removes the dialog. `log_ctx` labels the forwarding error log.
     fn settleFailedInvite(self: *Pbx, dlg: *call.Dialog, resp: msg.Response, data: []u8, from: std.Io.net.IpAddress, dest_addr: std.Io.net.IpAddress, fwd_buf: []u8, comptime log_ctx: []const u8) void {
-        proxy.handleResponse(resp, dest_addr, from, &self.socket, data, &self.rtp_sessions, self.allocator, fwd_buf) catch |err| {
+        proxy.handleResponse(resp, dest_addr, from, &self.socket, data, &self.rtp_sessions, self.advertisedIp(), self.allocator, fwd_buf) catch |err| {
             log.err("handleResponse " ++ log_ctx ++ ": {}", .{err});
         };
         dlg.storeInviteResponse(data) catch |err| {
             log.err("storeInviteResponse failed: {}", .{err});
         };
+
         dlg.completeInviteTxn(std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds());
         // Lets a retransmitted caller INVITE replay instead of re-forwarding.
         if (resp.via_branch2.len > 0) {
@@ -689,7 +717,7 @@ pub const Pbx = struct {
         call_ctx.caller_via = null;
         call_ctx.caller_from = null;
         call_ctx.caller_to = null;
-        proxy.handleResponse(resp, dest_addr, from, &self.socket, data, &self.rtp_sessions, self.allocator, fwd_buf) catch |err| {
+        proxy.handleResponse(resp, dest_addr, from, &self.socket, data, &self.rtp_sessions, self.advertisedIp(), self.allocator, fwd_buf) catch |err| {
             if (raced) {
                 log.err("handleResponse 2xx race: {}", .{err});
             } else {
@@ -750,7 +778,7 @@ pub const Pbx = struct {
                         if (call_ctx.state == .proceeding or call_ctx.state == .ringing) {
                             call_ctx.state = .ringing;
                             call_ctx.callee_resp_addr = from;
-                            proxy.handleResponse(resp, dest_addr, from, &self.socket, data, &self.rtp_sessions, self.allocator, fwd_buf) catch |err| {
+                            proxy.handleResponse(resp, dest_addr, from, &self.socket, data, &self.rtp_sessions, self.advertisedIp(), self.allocator, fwd_buf) catch |err| {
                                 log.err("handleResponse 1xx: {}", .{err});
                             };
                         }
@@ -764,7 +792,7 @@ pub const Pbx = struct {
                             self.answerInvite(dlg, resp, data, from, dest_addr, fwd_buf, true);
                         } else if (call_ctx.state == .answered) {
                             // Retransmitted 2xx: the caller may have lost the first.
-                            proxy.handleResponse(resp, dest_addr, from, &self.socket, data, &self.rtp_sessions, self.allocator, fwd_buf) catch |err| {
+                            proxy.handleResponse(resp, dest_addr, from, &self.socket, data, &self.rtp_sessions, self.advertisedIp(), self.allocator, fwd_buf) catch |err| {
                                 log.err("handleResponse 2xx retransmit: {}", .{err});
                             };
                         } else if (call_ctx.state == .established) {
@@ -772,7 +800,7 @@ pub const Pbx = struct {
                             // or Timer B would later send a spurious 408.
                             log.info("call {s} re-INVITE answered ({d} {s})", .{ resp.call_id, resp.status_code, resp.reason_phrase });
                             call_ctx.callee_resp_addr = from;
-                            proxy.handleResponse(resp, dest_addr, from, &self.socket, data, &self.rtp_sessions, self.allocator, fwd_buf) catch |err| {
+                            proxy.handleResponse(resp, dest_addr, from, &self.socket, data, &self.rtp_sessions, self.advertisedIp(), self.allocator, fwd_buf) catch |err| {
                                 log.err("handleResponse re-invite: {}", .{err});
                             };
                             dlg.completeInviteTxn(std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds());
@@ -780,7 +808,7 @@ pub const Pbx = struct {
                     } else {
                         // Not dest_addr: the callee may have sent the request.
                         const peer_addr = responseDest(call_ctx, from);
-                        proxy.handleResponse(resp, peer_addr, from, &self.socket, data, &self.rtp_sessions, self.allocator, fwd_buf) catch |err| {
+                        proxy.handleResponse(resp, peer_addr, from, &self.socket, data, &self.rtp_sessions, self.advertisedIp(), self.allocator, fwd_buf) catch |err| {
                             log.err("handleResponse non-invite: {}", .{err});
                         };
                         if (call_ctx.state == .terminated) {
@@ -796,7 +824,7 @@ pub const Pbx = struct {
                         if (resp.cseq_num != call_ctx.invite_cseq) return;
                         log.info("call {s} re-INVITE rejected ({d} {s}), dialog kept", .{ resp.call_id, resp.status_code, resp.reason_phrase });
                         call_ctx.rejected_cseq = resp.cseq_num;
-                        proxy.handleResponse(resp, dest_addr, from, &self.socket, data, &self.rtp_sessions, self.allocator, fwd_buf) catch |err| {
+                        proxy.handleResponse(resp, dest_addr, from, &self.socket, data, &self.rtp_sessions, self.advertisedIp(), self.allocator, fwd_buf) catch |err| {
                             log.err("handleResponse re-invite reject: {}", .{err});
                         };
                         dlg.completeInviteTxn(std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds());
@@ -812,7 +840,7 @@ pub const Pbx = struct {
                         // A rejected BYE: relay and remove the dialog, or it leaks.
                         // Never cached as an INVITE response.
                         log.info("call {s} torn down on BYE final ({d} {s})", .{ resp.call_id, resp.status_code, resp.reason_phrase });
-                        proxy.handleResponse(resp, responseDest(call_ctx, from), from, &self.socket, data, &self.rtp_sessions, self.allocator, fwd_buf) catch |err| {
+                        proxy.handleResponse(resp, responseDest(call_ctx, from), from, &self.socket, data, &self.rtp_sessions, self.advertisedIp(), self.allocator, fwd_buf) catch |err| {
                             log.err("handleResponse post-teardown: {}", .{err});
                         };
                         self.dropCall(resp.call_id);
@@ -820,7 +848,7 @@ pub const Pbx = struct {
                 },
             }
         } else {
-            proxy.handleResponse(resp, dest_addr, from, &self.socket, data, &self.rtp_sessions, self.allocator, fwd_buf) catch |err| {
+            proxy.handleResponse(resp, dest_addr, from, &self.socket, data, &self.rtp_sessions, self.advertisedIp(), self.allocator, fwd_buf) catch |err| {
                 log.err("handleResponse no-ctx: {}", .{err});
             };
         }
@@ -829,6 +857,57 @@ pub const Pbx = struct {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+/// Ephemeral-port server with the test accounts.
+fn testServer(allocator: std.mem.Allocator) !Pbx {
+    return testServerWith(allocator, .{ .port = 0 });
+}
+
+fn testServerWith(allocator: std.mem.Allocator, config: Config) !Pbx {
+    var server = try Pbx.init(allocator, std.testing.io, config);
+    errdefer server.deinit();
+    try server.auth.addUser("alice", "alicepass");
+    try server.auth.addUser("bob", "bobpass");
+    return server;
+}
+
+test "advertised address appears in Via, Record-Route and both SDPs" {
+    var server = try testServerWith(std.testing.allocator, .{ .port = 0, .advertise = .{ 10, 1, 2, 3 } });
+    defer server.deinit();
+
+    var alice = try transport.UdpSocket.init(std.testing.io, 0);
+    defer alice.deinit();
+    var bob = try transport.UdpSocket.init(std.testing.io, 0);
+    defer bob.deinit();
+    const alice_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(alice.socket.address.ip4.port) };
+    const bob_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(bob.socket.address.ip4.port) };
+
+    var resp_buf: [4096]u8 = undefined;
+    var fwd_buf: [4096]u8 = undefined;
+    var recv_buf: [4096]u8 = undefined;
+    try server.reg.register("sip:bob@127.0.0.1:5060", bob_addr, 3600, "bobreg", 1);
+    try inviteHandshake(&server, "adv-1", "z9hG4bKadv", alice_addr, true, &resp_buf, &fwd_buf);
+
+    const invite = (try bob.recvFromTimeout(&recv_buf, transport.timeoutMs(2000))).data;
+    try std.testing.expect(std.mem.find(u8, invite, "Via: SIP/2.0/UDP 10.1.2.3:0;branch=") != null);
+    try std.testing.expect(std.mem.find(u8, invite, "Record-Route: <sip:10.1.2.3:0;lr>\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, invite, "c=IN IP4 10.1.2.3\r\n") != null);
+
+    _ = try alice.recvFromTimeout(&recv_buf, transport.timeoutMs(2000)); // 100 Trying
+    const sdp_body = "v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio 4000 RTP/AVP 0\r\n";
+    var raw: [1024]u8 = undefined;
+    try deliverResponse(&server, try std.fmt.bufPrint(&raw, "SIP/2.0 200 OK\r\n" ++
+        "Via: SIP/2.0/UDP 10.1.2.3:0;branch=z9hG4bKx\r\n" ++
+        "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKadv\r\n" ++
+        "From: <sip:alice@127.0.0.1:5060>;tag=aliceTag\r\n" ++
+        "To: <sip:bob@127.0.0.1:5060>;tag=bobTag\r\n" ++
+        "Call-ID: adv-1\r\n" ++
+        "CSeq: 1 INVITE\r\n" ++
+        "Content-Type: application/sdp\r\n" ++
+        "Content-Length: {d}\r\n\r\n{s}", .{ sdp_body.len, sdp_body }), bob_addr, &fwd_buf);
+    const ok = (try alice.recvFromTimeout(&recv_buf, transport.timeoutMs(2000))).data;
+    try std.testing.expect(std.mem.find(u8, ok, "c=IN IP4 10.1.2.3\r\n") != null);
 }
 
 /// Alice's socketless peer address. These ports must avoid those in
@@ -942,7 +1021,7 @@ fn deliverResponse(pbx: *Pbx, raw: []const u8, from: std.Io.net.IpAddress, fwd_b
 }
 
 test "e2e full call flow REGISTER INVITE 180 200 ACK BYE" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -1015,7 +1094,7 @@ test "e2e full call flow REGISTER INVITE 180 200 ACK BYE" {
 }
 
 test "e2e authed INVITE unknown user 404 and retransmission cache" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -1050,7 +1129,7 @@ test "e2e authed INVITE unknown user 404 and retransmission cache" {
 }
 
 test "e2e bare INVITE is challenged before lookup" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -1073,7 +1152,7 @@ test "e2e bare INVITE is challenged before lookup" {
 }
 
 test "e2e INVITE with wrong password is challenged, not forwarded" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -1102,7 +1181,7 @@ test "e2e INVITE with wrong password is challenged, not forwarded" {
 }
 
 test "e2e INVITE unknown user is challenged, never 404" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -1124,7 +1203,7 @@ test "e2e INVITE unknown user is challenged, never 404" {
 }
 
 test "e2e authed INVITE duplicate absorbs without re-forward" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var bob_sock = try transport.UdpSocket.init(std.testing.io, 0);
@@ -1169,7 +1248,7 @@ test "e2e authed INVITE duplicate absorbs without re-forward" {
 }
 
 test "e2e CANCEL then 2xx race goes to answered" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -1204,7 +1283,7 @@ test "e2e CANCEL then 2xx race goes to answered" {
 }
 
 test "e2e CANCEL then 487 terminates and removes call" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -1238,7 +1317,7 @@ test "e2e CANCEL then 487 terminates and removes call" {
 }
 
 test "e2e registration expiry with short TTL" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
     try server.auth.addUser("short", "shortpass");
 
@@ -1251,7 +1330,7 @@ test "e2e registration expiry with short TTL" {
 }
 
 test "e2e RTP session created on INVITE with SDP, sockets opened on ACK" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -1311,7 +1390,7 @@ test "e2e RTP session created on INVITE with SDP, sockets opened on ACK" {
 }
 
 test "e2e duplicate REGISTER retransmission replays 200 OK" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
     try server.auth.addUser("dup", "duppass");
 
@@ -1325,7 +1404,7 @@ test "e2e duplicate REGISTER retransmission replays 200 OK" {
 }
 
 test "e2e REGISTER without credentials stores nothing" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -1344,7 +1423,7 @@ test "e2e REGISTER without credentials stores nothing" {
 }
 
 test "e2e REGISTER with wrong password stores nothing" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     const nonce = try server.auth.issueNonce();
@@ -1377,7 +1456,7 @@ test "e2e REGISTER with wrong password stores nothing" {
 }
 
 test "e2e REGISTER with stale nonce stores nothing" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     const nonce = try server.auth.issueNonce();
@@ -1414,7 +1493,7 @@ test "e2e REGISTER with stale nonce stores nothing" {
 }
 
 test "e2e CANCEL with missing callee sends 481" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -1436,7 +1515,7 @@ test "e2e CANCEL with missing callee sends 481" {
 }
 
 test "e2e handleTimeout retransmits overdue INVITE transaction" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -1458,7 +1537,7 @@ test "e2e handleTimeout retransmits overdue INVITE transaction" {
 }
 
 test "e2e Timer B expiry sends 408 and tears down the call" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -1483,7 +1562,7 @@ test "e2e Timer B expiry sends 408 and tears down the call" {
 }
 
 test "e2e 2xx removes the INVITE client transaction" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -1516,7 +1595,7 @@ test "e2e 2xx removes the INVITE client transaction" {
 }
 
 test "e2e 486 completes the transaction and Timer D sweeps it" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -1554,7 +1633,7 @@ test "e2e 486 completes the transaction and Timer D sweeps it" {
 }
 
 test "e2e BYE removes the INVITE client transaction" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -1590,7 +1669,7 @@ test "e2e BYE removes the INVITE client transaction" {
 }
 
 test "e2e rejected callee-BYE routes to callee and removes dialog" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var bob_sock = try transport.UdpSocket.init(std.testing.io, 0);
@@ -1675,7 +1754,7 @@ fn establishDialog(server: *Pbx, call_id: []const u8, bob_addr: std.Io.net.IpAdd
 }
 
 test "e2e re-INVITE established forwards and updates caller leg" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var bob_sock = try transport.UdpSocket.init(std.testing.io, 0);
@@ -1726,7 +1805,7 @@ test "e2e re-INVITE established forwards and updates caller leg" {
 }
 
 test "e2e established same-branch duplicate absorbs" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -1752,7 +1831,7 @@ test "e2e established same-branch duplicate absorbs" {
 }
 
 test "e2e established stale-CSeq new-branch absorbs" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -1776,7 +1855,7 @@ test "e2e established stale-CSeq new-branch absorbs" {
 }
 
 test "e2e 200-to-reinvite keeps established, completes txn" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -1810,7 +1889,7 @@ test "e2e 200-to-reinvite keeps established, completes txn" {
 }
 
 test "e2e re-leg Timer-B 408s without teardown" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -1843,7 +1922,7 @@ test "e2e re-leg Timer-B 408s without teardown" {
 }
 
 test "e2e re-INVITE without SDP forwards unchanged" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -1869,7 +1948,7 @@ test "e2e re-INVITE without SDP forwards unchanged" {
 }
 
 test "e2e forwarded INVITE carries PBX-rewritten SDP" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var bob_sock = try transport.UdpSocket.init(std.testing.io, 0);
@@ -1903,7 +1982,7 @@ test "e2e forwarded INVITE carries PBX-rewritten SDP" {
 }
 
 test "e2e 486 retransmit replays cached error instead of re-forwarding" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -1940,7 +2019,7 @@ test "e2e 486 retransmit replays cached error instead of re-forwarding" {
 }
 
 test "e2e INVITE with exhausted Max-Forwards gets no dialog" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -1967,7 +2046,7 @@ test "e2e INVITE with exhausted Max-Forwards gets no dialog" {
 }
 
 test "e2e INVITE past the dialog cap gets 503" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var caller_sock = try transport.UdpSocket.init(std.testing.io, 0);
@@ -2014,7 +2093,7 @@ test "e2e INVITE past the dialog cap gets 503" {
 }
 
 test "e2e MESSAGE forwards the request and absorbs the callee's response" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var alice = try transport.UdpSocket.init(std.testing.io, 0);
@@ -2060,7 +2139,7 @@ test "e2e MESSAGE forwards the request and absorbs the callee's response" {
 }
 
 test "e2e unsupported method gets 501 and the INVITE carries Record-Route" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var peer = try transport.UdpSocket.init(std.testing.io, 0);
@@ -2093,7 +2172,7 @@ test "e2e unsupported method gets 501 and the INVITE carries Record-Route" {
 }
 
 test "e2e OPTIONS to a registered user is answered and not forwarded" {
-    var server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+    var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
     var alice = try transport.UdpSocket.init(std.testing.io, 0);
@@ -2137,7 +2216,7 @@ const Peers = struct {
     /// Registers both users and forwards an INVITE with SDP for `call_id`,
     /// draining the resulting datagrams. Initializes in place.
     fn init(self: *Peers, call_id: []const u8) !void {
-        self.server = try Pbx.init(std.testing.allocator, std.testing.io, 0);
+        self.server = try testServer(std.testing.allocator);
         errdefer self.server.deinit();
         self.alice = try transport.UdpSocket.init(std.testing.io, 0);
         errdefer self.alice.deinit();
@@ -2390,7 +2469,7 @@ test "e2e REGISTER for another user's address gets 403" {
 test "alloc baseline REGISTER handshake" {
     const test_alloc = @import("test_alloc.zig");
     var counting = test_alloc.Counting{ .parent = std.heap.page_allocator };
-    var server = try Pbx.init(counting.allocator(), std.testing.io, 0);
+    var server = try testServer(counting.allocator());
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -2401,7 +2480,7 @@ test "alloc baseline REGISTER handshake" {
 test "alloc baseline INVITE forward" {
     const test_alloc = @import("test_alloc.zig");
     var counting = test_alloc.Counting{ .parent = std.heap.page_allocator };
-    var server = try Pbx.init(counting.allocator(), std.testing.io, 0);
+    var server = try testServer(counting.allocator());
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -2418,7 +2497,7 @@ test "alloc baseline INVITE forward" {
 test "alloc baseline BYE teardown" {
     const test_alloc = @import("test_alloc.zig");
     var counting = test_alloc.Counting{ .parent = std.heap.page_allocator };
-    var server = try Pbx.init(counting.allocator(), std.testing.io, 0);
+    var server = try testServer(counting.allocator());
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -2451,7 +2530,7 @@ test "alloc baseline BYE teardown" {
 test "alloc baseline bare INVITE 401" {
     const test_alloc = @import("test_alloc.zig");
     var counting = test_alloc.Counting{ .parent = std.heap.page_allocator };
-    var server = try Pbx.init(counting.allocator(), std.testing.io, 0);
+    var server = try testServer(counting.allocator());
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;
@@ -2474,7 +2553,7 @@ test "alloc baseline bare INVITE 401" {
 test "alloc baseline 404 miss avoids lookup alloc" {
     const test_alloc = @import("test_alloc.zig");
     var counting = test_alloc.Counting{ .parent = std.heap.page_allocator };
-    var server = try Pbx.init(counting.allocator(), std.testing.io, 0);
+    var server = try testServer(counting.allocator());
     defer server.deinit();
 
     var resp_buf: [4096]u8 = undefined;

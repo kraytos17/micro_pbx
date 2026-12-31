@@ -35,6 +35,7 @@ The `pjsua_*` scenarios are skipped when `pjsua` (from pjproject) is not on the
 | `pjsua_callee` | a real user agent answers and its RTP arrives through the relay |
 | `pjsua_to_pjsua` | two real user agents; hang-up from either side goes through the PBX |
 | `pjsua_cancel` | a real caller cancels while the callee rings |
+| `pjsua_over_lan_address` | a call with `--bind` on the machine's LAN address |
 | `garbage_datagrams_ignored` | malformed input does not disturb the PBX |
 | `no_errors` | the PBX logged no errors during the run |
 
@@ -54,6 +55,7 @@ The PBX routes by source address, so these are fixed.
 | 5061 | SIPp caller and Python callers (`UAC_PORT`) |
 | 5063 | silent contact (`SILENT_PORT`); nothing listens |
 | 5070 | SIPp callee and registered contact (`UAS_PORT`) |
+| 5080 | second PBX on the LAN address (`pjsua_over_lan_address`) |
 | 5090, 5092 | unit-test peers (`test_alice_addr`, `test_bob_addr`) |
 | 20000 | Python caller RTP |
 | 20002 | Python caller RTP after re-INVITE |

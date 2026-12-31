@@ -34,8 +34,9 @@ class Pjsua:
 
 
 @contextmanager
-def pjsua(logs_dir, name, user, password, port, rtp_port, *extra):
-    """Start a registered pjsua on loopback; always quit and reaped.
+def pjsua(logs_dir, name, user, password, port, rtp_port, *extra,
+          host="127.0.0.1", pbx_port=5060):
+    """Start a registered pjsua on `host`; always quit and reaped.
 
     One codec only, so pjsua sends no follow-up UPDATE to lock it.
     """
@@ -45,8 +46,8 @@ def pjsua(logs_dir, name, user, password, port, rtp_port, *extra):
         "stdbuf", "-oL", "pjsua", "--null-audio", "--no-tcp", "--no-vad",
         "--use-timer=0",
         f"--local-port={port}", f"--rtp-port={rtp_port}",
-        "--ip-addr=127.0.0.1", "--bound-addr=127.0.0.1",
-        f"--id=sip:{user}@127.0.0.1", "--registrar=sip:127.0.0.1:5060",
+        f"--ip-addr={host}", f"--bound-addr={host}",
+        f"--id=sip:{user}@{host}", f"--registrar=sip:{host}:{pbx_port}",
         "--realm=*", f"--username={user}", f"--password={password}",
         "--dis-codec=*", "--add-codec=pcmu",
         "--no-color", "--app-log-level=4", *extra,

@@ -5,7 +5,9 @@ Limitations and open work. Last reviewed 2026-12-31.
 ## Current limitations
 
 - IPv4 and UDP only: no TCP, TLS, SIPS, IPv6 or SRTP.
-- `127.0.0.1` is hardcoded in `Via` and SDP, and the port is fixed at 5060.
+- No NAT traversal: peers must reach the advertised address directly, and send
+  media from the address they signal from.
+- `a=rtcp` lines in SDP are not rewritten, so RTCP bypasses the relay.
 - Registrations are in memory and lost on restart. Credential changes need a
   restart.
 - A registration binds to the packet's source address, not the `Contact`
@@ -30,13 +32,10 @@ Each is done when a test covers it.
 - INVITE does not tie the `From` header to the authenticated user.
 - MESSAGE is unauthenticated.
 - Responses are accepted from any source address.
-- Built-in accounts stay active when a users file is loaded.
 
 ## Next
 
 ### 1. Operations
-- Configurable bind address, port and **advertised address** (replacing the
-  hardcoded `127.0.0.1`). Required for any use beyond loopback.
 - Graceful shutdown on SIGTERM.
 - Registrations that survive a restart.
 

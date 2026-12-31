@@ -1,10 +1,10 @@
 # Manual testing with baresip
 
-This exercises registration and signalling between two real clients. Audio is
-not expected to work when the clients use a LAN address, because the PBX
-advertises `127.0.0.1` for media.
+This exercises a call between two real clients.
 
-1. Start the PBX: `./zig-out/bin/micro_pbx`
+1. Create `users.conf` with `alice:alicepass` and `bob:bobpass`, then start the
+   PBX with your LAN address:
+   `./zig-out/bin/micro_pbx --advertise 192.168.50.55 users.conf`
 2. Create two baresip configurations, `~/.baresip` and `~/.baresip-bob`.
    Replace `192.168.50.55` with your machine's LAN address and `wlo1` with its
    interface.

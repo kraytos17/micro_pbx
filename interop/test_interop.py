@@ -12,11 +12,14 @@ S4+S5, S6, callee-BYE ×2. S8 (Timer-B 408, ~40s) is slow.
 
 import os
 import socket
+import subprocess
 import time
 
 import pytest
 
 from conftest import (
+    INT,
+    ROOT,
     PBX_HOST,
     PBX_PORT,
     SILENT_PORT,
@@ -430,6 +433,54 @@ def test_pjsua_cancel(pbx, logs_dir):
             alice.wait_for("DISCONNECTED")
             bob.wait_for("DISCONNECTED")
             time.sleep(0.5)
+
+
+@needs_pjsua
+def test_pjsua_over_lan_address(tmp_path, logs_dir, pbx):
+    """A second PBX on this machine's LAN address: signalling and media work
+    only if every advertised address is that one, not loopback."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("192.0.2.1", 9))  # no packet is sent
+        lan = probe.getsockname()[0]
+    except OSError:
+        pytest.skip("no network interface")
+    finally:
+        probe.close()
+    if lan.startswith("127."):
+        pytest.skip("no non-loopback address")
+
+    port = 5080
+    log_path = logs_dir / "pbx-lan.log"
+    with open(log_path, "wb") as out:
+        server = subprocess.Popen(
+            [str(ROOT / "zig-out" / "bin" / "micro_pbx"), "--bind", lan,
+             "--port", str(port), str(INT / "users.conf")],
+            stdout=out, stderr=subprocess.STDOUT)
+    try:
+        at = {"host": lan, "pbx_port": port}
+        with pjsua(logs_dir, "pj4-bob", "bob", "bobpass", UAS_PORT, 4000,
+                   "--auto-answer=200", **at) as bob:
+            bob.wait_for("registration success")
+            with pjsua(logs_dir, "pj4-alice", "alice", "alicepass", UAC_PORT,
+                       20000, f"sip:bob@{lan}:{port}", **at) as alice:
+                alice.wait_for("state changed to CONFIRMED")
+                time.sleep(1)  # let media flow both ways
+                alice.hang_up()
+                alice.wait_for("DISCONNECTED")
+                bob.wait_for("DISCONNECTED")
+                time.sleep(0.5)
+    finally:
+        server.terminate()
+        server.wait(timeout=5)
+
+    text = log_path.read_text(errors="replace")
+    assert f"advertising {lan}" in text
+    for needle in ("Forwarding from caller to callee",
+                   "Forwarding from callee to caller",
+                   "removed on BYE response"):
+        assert needle in text, f"no '{needle}' in {log_path}"
+    assert "] error(" not in text
 
 
 # Must stay last: asserts the whole run left no error-level PBX log behind

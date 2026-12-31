@@ -4,8 +4,8 @@ A small SIP (RFC 3261) registrar and stateful proxy with an RTP relay,
 written in Zig. Phones register with it, call each other through it and send
 instant messages.
 
-**Status:** works on loopback only. `127.0.0.1` is hardcoded in the addresses
-it advertises, so it cannot yet serve phones on a network.
+**Status:** works on one machine or a trusted local network. There is no NAT
+traversal or encryption.
 
 ## Features
 
@@ -19,17 +19,29 @@ it advertises, so it cannot yet serve phones on a network.
 
 Requires Zig `0.17.1`.
 
-```sh
-zig build                           # builds zig-out/bin/micro_pbx
-./zig-out/bin/micro_pbx users.conf
+Create `users.conf` with one `user:password` per line:
+
+```
+alice:choose-a-password
+bob:choose-another
 ```
 
-It listens on UDP `0.0.0.0:5060` and logs to stderr. `users.conf` holds one
-`user:password` per line and is optional (default `./users.conf`).
+Then build and run, giving the address phones use to reach this machine:
 
-> **Warning:** the accounts `alice`, `bob` and `silent`, with the passwords
-> `alicepass`, `bobpass` and `silentpass`, always exist. A users file can
-> change their passwords but not remove them. Run only on a trusted network.
+```sh
+zig build                           # builds zig-out/bin/micro_pbx
+./zig-out/bin/micro_pbx --advertise 192.168.1.10 users.conf
+```
+
+| Option | Default |
+|---|---|
+| `--advertise IP` | the `--bind` address, else `127.0.0.1` (this machine only) |
+| `--bind IP` | all interfaces |
+| `--port N` | 5060 |
+| users file | `./users.conf` |
+
+There are no built-in accounts: without a users file nobody can register or
+call. SIP and RTP are unencrypted, so run it only on a trusted network.
 
 ## Testing
 

@@ -54,28 +54,92 @@ fn pbxLog(
     stderr.writer.print(format ++ "\n", args) catch return;
 }
 
-/// Starts the PBX on port 5060 and runs until error. The first argument names
-/// the users file (default `users.conf`).
+const usage = "usage: micro_pbx [--bind IP] [--port N] [--advertise IP] [users.conf]";
+
+const Options = struct {
+    config: pbx.Config = .{},
+    users_path: []const u8 = "users.conf",
+};
+
+/// Parses the arguments after the program name. `args.next()` yields them.
+fn parseArgs(args: anytype) !Options {
+    var options: Options = .{};
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--bind")) {
+            options.config.bind = try parseIp(args.next() orelse return error.MissingValue);
+        } else if (std.mem.eql(u8, arg, "--advertise")) {
+            const ip = try parseIp(args.next() orelse return error.MissingValue);
+            if (std.mem.allEqual(u8, &ip, 0)) return error.UnroutableAdvertise;
+            options.config.advertise = ip;
+        } else if (std.mem.eql(u8, arg, "--port")) {
+            options.config.port = try std.fmt.parseInt(u16, args.next() orelse return error.MissingValue, 10);
+            if (options.config.port == 0) return error.InvalidPort;
+        } else if (std.mem.startsWith(u8, arg, "--")) {
+            return error.UnknownOption;
+        } else {
+            options.users_path = arg;
+        }
+    }
+    return options;
+}
+
+fn parseIp(text: []const u8) ![4]u8 {
+    return (try std.Io.net.Ip4Address.parse(text, 0)).bytes;
+}
+
+/// Parses the command line, loads the users file and runs until error.
 pub fn main(init: std.process.Init) !void {
     var gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     defer _ = gpa.deinit();
 
-    var server = try pbx.Pbx.init(gpa.allocator(), init.io, 5060);
-    defer server.deinit();
-
     var arg_it = std.process.Args.Iterator.init(init.minimal.args);
     _ = arg_it.skip();
-    const users_path = arg_it.next() orelse "users.conf";
-    if (server.auth.loadUsersFile(users_path)) |loaded| {
-        log.info("loaded {d} users from {s}", .{ loaded, users_path });
+    const options = parseArgs(&arg_it) catch |err| {
+        log.err("{t}; {s}", .{ err, usage });
+        std.process.exit(2);
+    };
+
+    const config = options.config;
+    var server = try pbx.Pbx.init(gpa.allocator(), init.io, config);
+    defer server.deinit();
+    if (server.auth.loadUsersFile(options.users_path)) |loaded| {
+        log.info("loaded {d} users from {s}", .{ loaded, options.users_path });
     } else |err| {
-        log.warn("users file {s} unreadable ({}), keeping seeded users", .{ users_path, err });
+        log.warn("users file {s} unreadable ({}), nobody can register or call", .{ options.users_path, err });
     }
 
-    log.info("PBX listening on 0.0.0.0:5060", .{});
+    const bind = config.bind;
+    const ip = config.advertisedAddress();
+    if (config.advertise == null and std.mem.allEqual(u8, &bind, 0)) {
+        log.warn("no --advertise address, only clients on this machine will work", .{});
+    }
+    log.info("PBX listening on {d}.{d}.{d}.{d}:{d}, advertising {d}.{d}.{d}.{d}", .{
+        bind[0], bind[1], bind[2], bind[3], config.port, ip[0], ip[1], ip[2], ip[3],
+    });
     try server.run();
 }
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "parseArgs reads options and the users path" {
+    var args = std.mem.tokenizeScalar(u8, "--bind 10.0.0.5 --port 5080 my.conf", ' ');
+    const options = try parseArgs(&args);
+    try std.testing.expectEqual(5080, options.config.port);
+    try std.testing.expectEqualStrings("my.conf", options.users_path);
+    try std.testing.expectEqual([4]u8{ 10, 0, 0, 5 }, options.config.advertisedAddress());
+}
+
+test "parseArgs rejects bad input" {
+    const cases = [_]struct { []const u8, anyerror }{
+        .{ "--advertise 0.0.0.0", error.UnroutableAdvertise },
+        .{ "--port 0", error.InvalidPort },
+        .{ "--port", error.MissingValue },
+        .{ "--verbose", error.UnknownOption },
+    };
+    for (cases) |case| {
+        var args = std.mem.tokenizeScalar(u8, case[0], ' ');
+        try std.testing.expectError(case[1], parseArgs(&args));
+    }
 }

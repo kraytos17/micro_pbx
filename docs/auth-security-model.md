@@ -24,8 +24,6 @@ MD5 is used because SIP clients expect it.
 - **No transport security.** SIP and RTP are plain UDP, and the PBX listens on
   all interfaces. An observer can read everything and attack weak passwords
   offline. Run it only on a trusted network.
-- **Built-in accounts.** `alice`, `bob` and `silent` with known passwords are
-  always present unless a users file overrides their passwords.
 - **In-dialog requests are identified by source address alone.** ACK, CANCEL
   and re-INVITE must come from the caller, BYE from the caller or callee. UDP
   source addresses can be spoofed.
@@ -39,5 +37,5 @@ MD5 is used because SIP clients expect it.
 
 `user:password` lines, read from the path given on the command line or
 `./users.conf`. Blank lines and `#` comments are skipped, malformed lines are
-skipped with a warning. If the file cannot be read, only the built-in accounts
-exist. Changes need a restart.
+skipped with a warning. There are no built-in accounts, so if the file cannot
+be read nobody can register or call. Changes need a restart.

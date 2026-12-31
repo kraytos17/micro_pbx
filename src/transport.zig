@@ -33,7 +33,12 @@ pub const UdpSocket = struct {
     /// Binds IPv4 UDP on all interfaces; port 0 picks a free port.
     /// Fails with SocketBindFailed.
     pub fn init(io: Io, port: u16) !UdpSocket {
-        const addr = net.IpAddress{ .ip4 = net.Ip4Address.unspecified(port) };
+        return initOn(io, @splat(0), port);
+    }
+
+    /// Like `init`, but bound to one local address.
+    pub fn initOn(io: Io, ip: [4]u8, port: u16) !UdpSocket {
+        const addr = net.IpAddress{ .ip4 = .{ .bytes = ip, .port = port } };
         const socket = addr.bind(io, .{
             .mode = .dgram,
             .protocol = .udp,

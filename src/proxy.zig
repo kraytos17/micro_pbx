@@ -167,6 +167,7 @@ pub fn handleResponse(
     socket: *transport.UdpSocket,
     buf: []u8,
     rtp_sessions: *rtp.Sessions,
+    media_ip: []const u8,
     allocator: std.mem.Allocator,
     fwd_buf: []u8,
 ) !void {
@@ -175,7 +176,7 @@ pub fn handleResponse(
             if (resp.body.len > 0) {
                 const callee_sdp = try sdp.parseSdp(resp.body);
                 rtp_sessions.setCallee(resp.call_id, callee_addr, callee_sdp.port, callee_sdp.payload_type);
-                const rewritten_sdp = try sdp.rewriteSdp(resp.body, "127.0.0.1", session.relay_caller_port, allocator);
+                const rewritten_sdp = try sdp.rewriteSdp(resp.body, media_ip, session.relay_caller_port, allocator);
                 defer allocator.free(rewritten_sdp);
 
                 const rewritten_buf = try buildResponseWithSdp(buf, rewritten_sdp, fwd_buf);
