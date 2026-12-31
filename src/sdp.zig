@@ -68,21 +68,9 @@ pub fn rewriteSdp(
             defer allocator.free(port_str);
 
             try result.appendSlice(allocator, port_str);
-            try result.appendSlice(allocator, " RTP/AVP ");
-            // Formats follow the third space; the port's width varies.
-            var spaces: usize = 0;
-            var rest: []const u8 = "";
-            for (line, 0..) |c, i| {
-                if (c == ' ') {
-                    spaces += 1;
-                    if (spaces == 3) {
-                        rest = line[i + 1 ..];
-                        break;
-                    }
-                }
-            }
-
-            try result.appendSlice(allocator, rest);
+            // Keep the profile (RTP/AVP, RTP/SAVP, ...) and formats.
+            const after_port = std.mem.findScalar(u8, line[8..], ' ') orelse line[8..].len;
+            try result.appendSlice(allocator, line[8 + after_port ..]);
             try result.appendSlice(allocator, "\r\n");
         } else {
             try result.appendSlice(allocator, line);
@@ -90,6 +78,12 @@ pub fn rewriteSdp(
         }
     }
     return try result.toOwnedSlice(allocator);
+}
+
+test "rewrite keeps the media profile" {
+    const out = try rewriteSdp("m=audio 8000 RTP/SAVP 0 101\r\n", "127.0.0.1", 10000, std.testing.allocator);
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("m=audio 10000 RTP/SAVP 0 101\r\n", out);
 }
 
 test "parse SDP basic" {

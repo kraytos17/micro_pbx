@@ -138,6 +138,32 @@ def test_garbage_datagrams_ignored(pbx, logs_dir):
         register("alice", "alicepass", UAC_PORT)
 
 
+def test_large_message_arrives_whole(pbx, logs_dir):
+    """A datagram well past 4096 bytes is forwarded without truncation."""
+    register("bob", "bobpass", UAS_PORT)
+    body = b"x" * 20000 + b"END"
+    bob = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    alice = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        bob.bind((PBX_HOST, UAS_PORT))
+        alice.bind((PBX_HOST, UAC_PORT))
+        bob.settimeout(5)
+        alice.sendto(
+            b"MESSAGE sip:bob@127.0.0.1:5060 SIP/2.0\r\n"
+            b"Via: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bKbig\r\n"
+            b"From: <sip:alice@127.0.0.1>;tag=big\r\n"
+            b"To: <sip:bob@127.0.0.1>\r\n"
+            b"Call-ID: big-1\r\nCSeq: 1 MESSAGE\r\n"
+            b"Content-Type: text/plain\r\n"
+            b"Content-Length: %d\r\n\r\n%s" % (len(body), body),
+            (PBX_HOST, PBX_PORT))
+        got = bob.recv(65535)
+    finally:
+        bob.close()
+        alice.close()
+    assert got.endswith(b"\r\n\r\n" + body), f"got {len(got)} bytes"
+
+
 def test_s4_call_and_s5_absorb(pbx, logs_dir):
     """S4+S5 via Python authed caller + sipp UAS: 401 handshake, full call;
     mid-dialog duplicate INVITE (Timer-A style, same branch) absorbed —

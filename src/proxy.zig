@@ -250,20 +250,48 @@ pub fn handleRegister(
         log.warn("REGISTER {s} refused for user {s}", .{ aor, username });
         return try sendResponse(socket, from_addr, resp_buf, 403, "Forbidden", req);
     }
-    if (req.expires) |exp| {
-        if (exp == 0) {
-            registrar.unregister(aor);
-            return try sendResponse(socket, from_addr, resp_buf, 200, "OK", req);
-        }
-    }
 
-    const expires = req.expires orelse 3600;
-    registrar.register(aor, from_addr, expires, req.call_id, req.cseq_num) catch |err| switch (err) {
-        // A stale or retransmitted REGISTER still gets 200 OK.
-        error.DuplicateCallId => {},
-        else => return err,
-    };
-    return try sendResponse(socket, from_addr, resp_buf, 200, "OK", req);
+    const expires = contactExpires(req.contact) orelse req.expires orelse 3600;
+    if (expires == 0) {
+        registrar.unregister(aor);
+    } else {
+        registrar.register(aor, from_addr, expires, req.call_id, req.cseq_num) catch |err| switch (err) {
+            // A stale or retransmitted REGISTER still gets 200 OK.
+            error.DuplicateCallId => {},
+            else => return err,
+        };
+    }
+    return try sendRegistered(socket, from_addr, resp_buf, req, expires);
+}
+
+/// The `expires` parameter of a Contact header, not of the URI inside it.
+fn contactExpires(contact: ?[]const u8) ?u32 {
+    const value = contact orelse return null;
+    const params = value[std.mem.findScalar(u8, value, '>') orelse 0 ..];
+    var it = std.mem.splitScalar(u8, params, ';');
+    _ = it.next();
+    while (it.next()) |param| {
+        const eq = std.mem.findScalar(u8, param, '=') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, param[0..eq], " "), "expires")) continue;
+        return std.fmt.parseInt(u32, std.mem.trim(u8, param[eq + 1 ..], " "), 10) catch null;
+    }
+    return null;
+}
+
+/// Sends the 200 for a REGISTER, stating the granted lifetime.
+fn sendRegistered(
+    socket: *transport.UdpSocket,
+    to: std.Io.net.IpAddress,
+    buf: []u8,
+    req: msg.Request,
+    expires: u32,
+) !void {
+    const response = try buildResponse(buf, 200, "OK", req, null);
+    // Reopen the header section to add Expires.
+    const head = response.len - "Content-Length: 0\r\n\r\n".len;
+    var w = std.Io.Writer.fixed(buf[head..]);
+    try emit(&w, "Expires: {d}\r\nContent-Length: 0\r\n\r\n", .{expires});
+    try socket.sendTo(buf[0 .. head + w.end], to);
 }
 
 /// Returns the URI inside angle brackets, or the whole header if there are none.
@@ -441,7 +469,7 @@ pub fn buildNotImplemented(raw: []const u8, buf: []u8) ![]u8 {
 /// Content-Length. Returns a slice of `buf`.
 fn buildResponseWithSdp(raw: []const u8, sdp_body: []const u8, buf: []u8) ![]u8 {
     // Stripping only shrinks, and raw is bounded by the receive buffer.
-    var stripped_buf: [4096]u8 = undefined;
+    var stripped_buf: [transport.max_datagram]u8 = undefined;
     const stripped = stripTopVia(raw, &stripped_buf);
     const head_end = std.mem.find(u8, stripped, "\r\n\r\n") orelse return error.MalformedResponse;
     var w = std.Io.Writer.fixed(buf);
@@ -478,6 +506,15 @@ pub fn buildErrorAck(resp: msg.Response, buf: []u8) ![]u8 {
     try emit(&w, "CSeq: {d} ACK\r\n", .{resp.cseq_num});
     try emit(&w, "Content-Length: 0\r\n\r\n", .{});
     return w.buffered();
+}
+
+test "relayed SDP answer may exceed 4096 bytes" {
+    const padding: [6000]u8 = @splat('a');
+    const raw = "SIP/2.0 200 OK\r\nVia: a\r\nVia: b\r\nX-Pad: " ++ padding ++ "\r\nContent-Length: 0\r\n\r\n";
+    var out: [8192]u8 = undefined;
+    const got = try buildResponseWithSdp(raw, "v=0\r\n", &out);
+    try std.testing.expect(std.mem.endsWith(u8, got, "Content-Length: 5\r\n\r\nv=0\r\n"));
+    try std.testing.expect(got.len > 6000);
 }
 
 test "extractUri with brackets" {

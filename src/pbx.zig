@@ -115,9 +115,9 @@ pub const Pbx = struct {
 
     /// Runs the event loop forever: relays RTP, sweeps, then waits on SIP.
     pub fn run(self: *Pbx) !void {
-        var recv_buf: [4096]u8 = undefined;
-        var resp_buf: [4096]u8 = undefined;
-        var fwd_buf: [4096]u8 = undefined;
+        var recv_buf: [transport.max_datagram]u8 = undefined;
+        var resp_buf: [transport.max_datagram]u8 = undefined;
+        var fwd_buf: [transport.max_datagram]u8 = undefined;
         var rtp_buf: [2048]u8 = undefined;
         while (true) {
             _ = self.scratch.reset(.retain_capacity);
@@ -2624,6 +2624,42 @@ test "e2e in-dialog requests from a stranger are ignored" {
     try p.server.onInvite(reinvite, from, &p.resp_buf, &p.fwd_buf);
     try std.testing.expectEqual(@as(u32, 1), p.server.calls.get("c-spoof").?.call.invite_cseq);
     try Peers.expectSilence(&p.bob);
+}
+
+test "e2e REGISTER honours the Contact expires parameter and reports the grant" {
+    var p: Peers = undefined;
+    try p.init("c-exp");
+    defer p.deinit();
+
+    // The Contact parameter overrides the Expires header; 0 unregisters.
+    for ([_]u32{ 120, 0 }, 1..) |expires, i| {
+        const nonce = try p.server.auth.issueNonce();
+        const value = try auth.clientResponse(std.testing.allocator, "bob", "bobpass", nonce[0..], "REGISTER", "sip:bob@127.0.0.1:5060");
+        defer std.testing.allocator.free(value);
+        var raw: [1024]u8 = undefined;
+        const req = try parseRequest(try std.fmt.bufPrint(&raw, "REGISTER sip:bob@127.0.0.1:5060 SIP/2.0\r\n" ++
+            "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKexp{d}\r\n" ++
+            "From: <sip:bob@127.0.0.1:5060>;tag=e\r\n" ++
+            "To: <sip:bob@127.0.0.1:5060>\r\n" ++
+            "Call-ID: exp\r\n" ++
+            "CSeq: {d} REGISTER\r\n" ++
+            "Contact: <sip:bob@127.0.0.1;ob>;expires={d}\r\n" ++
+            "Expires: 3600\r\n" ++
+            "Authorization: {s}\r\n" ++
+            "Content-Length: 0\r\n\r\n", .{ i, i, expires, value }));
+        try p.server.onRegister(req, p.bob_addr, &p.resp_buf);
+
+        var line_buf: [32]u8 = undefined;
+        const granted = try std.fmt.bufPrint(&line_buf, "\r\nExpires: {d}\r\n", .{expires});
+        try std.testing.expect(std.mem.find(u8, try p.atBob(), granted) != null);
+        const found = p.server.reg.lookup("sip:bob");
+        if (expires == 0) {
+            try std.testing.expect(found == null);
+        } else {
+            const now = std.Io.Timestamp.now(std.testing.io, std.Io.Clock.real).toSeconds();
+            try std.testing.expect(found.?.expires_at <= now + expires);
+        }
+    }
 }
 
 test "e2e REGISTER for another user's address gets 403" {

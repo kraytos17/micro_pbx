@@ -6,6 +6,9 @@ const net = std.Io.net;
 
 const log = std.log.scoped(.transport);
 
+/// Buffer size for SIP messages: no UDP datagram is larger, so none is cut off.
+pub const max_datagram = 65535;
+
 /// Errors returned by UDP socket operations.
 pub const TransportError = error{
     SocketBindFailed,
