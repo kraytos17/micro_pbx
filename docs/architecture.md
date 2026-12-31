@@ -132,6 +132,11 @@ A BYE or CANCEL that does not match gets 481.
 All dialog teardown goes through `dropCall`, which frees the RTP session and
 then the dialog.
 
+Calls that no message will ever end are dropped by `reapAbandoned`
+(`Call.deadline`): a BYE unanswered for 32s, a 2xx not ACKed within 32s, and an
+established call with no audio and no SIP for 30 minutes. The PBX sends nothing
+when it does this.
+
 ## Borrowing rules
 
 - `Retransmission` and `TickEvent` point into map memory: send before mutating

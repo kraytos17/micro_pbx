@@ -18,6 +18,8 @@ Limitations and open work. Last reviewed 2026-12-31.
 - SDP in provisional responses (early media) is not rewritten.
 - ICE candidates pass through unchanged, so clients using ICE may bypass the
   relay.
+- A call silent for 30 minutes (no audio, no SIP) is forgotten, without telling
+  the phones. A very long hold that sends nothing loses its audio.
 - No session timers. SDP in an ACK (offerless re-INVITE) is not rewritten.
 - Only INVITE is retransmitted by the PBX.
 - MESSAGE's `200 OK` means accepted, not delivered.

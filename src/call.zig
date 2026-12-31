@@ -22,6 +22,11 @@ pub const CallState = enum {
     terminated,
 };
 
+/// How long an answered call may wait for its ACK (64*T1).
+pub const ack_timeout_ms: i64 = txn.timer_b_ms;
+/// An established call with no audio and no SIP for this long is abandoned.
+pub const idle_timeout_ms: i64 = 30 * 60 * 1000;
+
 /// The media endpoint an SDP offered.
 pub const Offer = struct { port: u16, payload_type: u7 };
 
@@ -67,6 +72,8 @@ pub const Call = struct {
     bye_peer: ?std.Io.net.IpAddress = null,
     /// When to drop the dialog if the BYE is never answered (ms).
     bye_deadline_ms: ?i64 = null,
+    /// Last audio or SIP from either party once answered (ms).
+    last_activity_ms: i64 = 0,
     /// Highest INVITE CSeq from the callee, or 0.
     callee_cseq: u32 = 0,
     reinvite: ?Reinvite = null,
@@ -79,6 +86,17 @@ pub const Call = struct {
     /// unauthenticated, so the source address identifies the sender.
     pub fn isCaller(self: *const Call, from: std.Io.net.IpAddress) bool {
         return addressEqual(from, self.caller_addr);
+    }
+
+    /// When the dialog should be dropped if nothing more happens, or null if
+    /// another timer covers its state.
+    pub fn deadline(self: *const Call) ?i64 {
+        if (self.bye_deadline_ms) |at| return at;
+        return switch (self.state) {
+            .answered => self.last_activity_ms + ack_timeout_ms,
+            .established => self.last_activity_ms + idle_timeout_ms,
+            else => null,
+        };
     }
 
     /// Reports whether a response from `from` belongs to this dialog.
@@ -186,8 +204,8 @@ pub fn nextDialogTimeout(dialogs: *std.StringHashMap(Dialog), now_ms: i64) i64 {
     var min_timeout: i64 = txn.timer_d_ms;
     var it = dialogs.iterator();
     while (it.next()) |entry| {
-        if (entry.value_ptr.call.bye_deadline_ms) |deadline| {
-            if (deadline - now_ms < min_timeout) min_timeout = deadline - now_ms;
+        if (entry.value_ptr.call.deadline()) |at| {
+            if (at - now_ms < min_timeout) min_timeout = at - now_ms;
         }
         if (entry.value_ptr.invite_txn) |*t| {
             if (t.state == .terminated) continue;

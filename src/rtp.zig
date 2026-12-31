@@ -82,6 +82,8 @@ pub const Session = struct {
     caller_payload_type: u7,
     /// 0 until answered.
     callee_payload_type: u7,
+    /// Set when a packet from either party arrives; the reader clears it.
+    heard: bool = false,
 };
 
 /// Per socket and pass; about a second of 20ms audio.
@@ -241,6 +243,7 @@ pub fn relayPacket(
         from.ip4.port == session.caller_rtp_port)
     {
         if (session.callee_rtp_port != 0) {
+            session.heard = true;
             log.debug("RTP: Forwarding from caller to callee: {} bytes", .{packet.len});
             const dest = net.IpAddress{ .ip4 = net.Ip4Address{ .bytes = session.callee_ip.ip4.bytes, .port = session.callee_rtp_port } };
             if (session.callee_sock) |*sock| {
@@ -252,6 +255,7 @@ pub fn relayPacket(
     } else if (std.mem.eql(u8, &from.ip4.bytes, &session.callee_ip.ip4.bytes) and
         from.ip4.port == session.callee_rtp_port)
     {
+        session.heard = true;
         log.debug("RTP: Forwarding from callee to caller: {} bytes", .{packet.len});
         const dest = net.IpAddress{ .ip4 = net.Ip4Address{ .bytes = session.caller_ip.ip4.bytes, .port = session.caller_rtp_port } };
         if (session.caller_sock) |*sock| {

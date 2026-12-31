@@ -210,6 +210,23 @@ def test_relay_keeps_up_with_three_calls(phones, logs_dir):
     assert max(delays) < 0.1, f"worst delay {max(delays) * 1000:.0f}ms"
 
 
+@pytest.mark.slow
+def test_answer_never_acked_frees_the_call(phones, logs_dir):
+    out = phones["alice"].invite("bob")
+    incoming = phones["bob"].ring()
+    incoming.answer()
+    out.remote = f"{out.remote};tag={incoming.tag}"
+    time.sleep(34)
+    phones["alice"].sip.settimeout(0.2)
+    try:
+        while True:
+            phones["alice"].recv()  # the unacknowledged 180 and 200
+    except TimeoutError:
+        phones["alice"].sip.settimeout(5)
+    out.bye()
+    phones["alice"].expect("SIP/2.0 481")
+
+
 def agent(logs_dir, name, user, slot, *extra):
     return pjsua(logs_dir, name, user, f"{user}pass", 5100 + slot,
                  22000 + 4 * slot, *extra)

@@ -264,7 +264,7 @@ pub const Pbx = struct {
             self.onInviteTimeout(id.branch);
         }
 
-        self.reapUnansweredByes(now_ms);
+        self.reapAbandoned(now_ms);
         self.txn_layer.sweepTerminated() catch |err| {
             log.err("sweepTerminated failed: {}", .{err});
         };
@@ -298,13 +298,29 @@ pub const Pbx = struct {
         }
     }
 
-    /// Drops dialogs whose BYE was never answered.
-    fn reapUnansweredByes(self: *Pbx, now_ms: i64) void {
+    /// Drops dialogs past their deadline: a BYE never answered, a 2xx never
+    /// ACKed, or a call gone silent.
+    fn reapAbandoned(self: *Pbx, now_ms: i64) void {
         var it = self.calls.iterator();
         while (it.next()) |entry| {
-            const deadline = entry.value_ptr.call.bye_deadline_ms orelse continue;
-            if (now_ms < deadline) continue;
-            log.info("call {s} removed, BYE unanswered", .{entry.key_ptr.*});
+            const ctx = &entry.value_ptr.call;
+            if (self.rtp_sessions.getSession(entry.key_ptr.*)) |session| {
+                if (session.heard) {
+                    session.heard = false;
+                    ctx.last_activity_ms = now_ms;
+                }
+            }
+
+            const at = ctx.deadline() orelse continue;
+            if (now_ms < at) continue;
+            const reason = if (ctx.bye_deadline_ms != null)
+                "BYE unanswered"
+            else if (ctx.state == .answered)
+                "no ACK"
+            else
+                "idle";
+
+            log.info("call {s} removed, {s}", .{ entry.key_ptr.*, reason });
             self.dropCall(entry.key_ptr.*);
             it = self.calls.iterator();
         }
@@ -609,6 +625,7 @@ pub const Pbx = struct {
         }
 
         call_ctx.reinvite = pending;
+        call_ctx.last_activity_ms = now_ms;
         if (from_callee) {
             call_ctx.callee_cseq = req.cseq_num;
         } else {
@@ -637,6 +654,7 @@ pub const Pbx = struct {
                 if (r.outcome == .pending) {
                     log.info("call {s} re-INVITE answered ({d} {s})", .{ resp.call_id, resp.status_code, resp.reason_phrase });
                     r.outcome = .accepted;
+                    dlg.call.last_activity_ms = std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds();
                     if (r.offer) |offer| self.setMedia(resp.call_id, r.from_callee, r.sender, offer);
                     dlg.completeInviteTxn(std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds());
                 }
@@ -679,6 +697,7 @@ pub const Pbx = struct {
             const rejected = if (from_callee) call_ctx.callee_rejected_cseq else call_ctx.caller_rejected_cseq;
             if (rejected != 0 and req.cseq_num == rejected) return;
             if (call_ctx.state == .answered) {
+                call_ctx.last_activity_ms = std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds();
                 call_ctx.state = .established;
                 log.info("call {s} established", .{req.call_id});
             }
@@ -855,6 +874,7 @@ pub const Pbx = struct {
     fn answerInvite(self: *Pbx, dlg: *call.Dialog, resp: msg.Response, data: []u8, from: std.Io.net.IpAddress, dest_addr: std.Io.net.IpAddress, fwd_buf: []u8, comptime raced: bool) void {
         const call_ctx = &dlg.call;
         call_ctx.state = .answered;
+        call_ctx.last_activity_ms = std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds();
         if (raced) {
             log.info("call {s} answered after CANCEL race ({d} {s})", .{ resp.call_id, resp.status_code, resp.reason_phrase });
         } else {
@@ -2836,6 +2856,42 @@ test "keep-alive datagrams are not answered" {
 
     p.server.onUnparsed(error.MalformedStartLine, "\r\n", p.alice_addr, &p.resp_buf);
     try Peers.expectSilence(&p.alice);
+}
+
+test "e2e answered call without an ACK is dropped after 64*T1" {
+    var p: Peers = undefined;
+    try p.init("c-noack");
+    defer p.deinit();
+
+    try p.reply("200 OK", "c-noack", 1, test_answer_sdp);
+    p.server.handleTimeout();
+    try std.testing.expect(p.server.calls.contains("c-noack"));
+
+    p.server.calls.getPtr("c-noack").?.call.last_activity_ms -= call.ack_timeout_ms;
+    p.server.handleTimeout();
+    try std.testing.expect(!p.server.calls.contains("c-noack"));
+    try std.testing.expect(p.server.rtp_sessions.getSession("c-noack") == null);
+}
+
+test "e2e established call is dropped when idle, kept while audio arrives" {
+    var p: Peers = undefined;
+    try p.init("c-idle");
+    defer p.deinit();
+
+    try p.reply("200 OK", "c-idle", 1, test_answer_sdp);
+    const dlg = p.server.calls.getPtr("c-idle").?;
+    dlg.call.state = .established;
+
+    // Long past the limit, but a packet arrived since the last pass.
+    dlg.call.last_activity_ms -= call.idle_timeout_ms;
+    p.server.rtp_sessions.getSession("c-idle").?.heard = true;
+    p.server.handleTimeout();
+    try std.testing.expect(p.server.calls.contains("c-idle"));
+
+    p.server.calls.getPtr("c-idle").?.call.last_activity_ms -= call.idle_timeout_ms;
+    p.server.handleTimeout();
+    try std.testing.expect(!p.server.calls.contains("c-idle"));
+    try std.testing.expect(p.server.rtp_sessions.getSession("c-idle") == null);
 }
 
 // Allocation baselines print per-op heap traffic. They count over
