@@ -64,14 +64,15 @@ re-INVITE through the PBX. A request with an unsupported method gets 501.
 
 ## Re-INVITE (`forwardReinvite`)
 
-Accepted only when the call is established, the CSeq is higher than the last
-INVITE and it comes from the caller's address. It is not challenged. The
-existing RTP session is kept and the caller's media endpoint updated. The new
-leg gets a new branch and takes over the dialog's transaction slot;
-`invite_branch` still identifies the original INVITE.
+Either party of an established call may renegotiate, which is how hold works.
+It is not challenged; the source address identifies the side. Each side has its
+own CSeq. A second re-INVITE while one is pending gets 491.
 
-If the re-INVITE is rejected or times out, the dialog stays up and the
-caller's ACK for the failure is absorbed.
+`Call.reinvite` records the sender, branch and offered media. Responses are
+matched by that branch and go back to the sender (`onReinviteResponse`), as does
+a 408 on timeout. The relay keeps its ports, and takes the new media endpoints
+only when the offer is accepted. A rejected or timed-out re-INVITE leaves the
+call as it was, and the sender's ACK for the failure is absorbed.
 
 ## MESSAGE and OPTIONS
 
@@ -103,7 +104,8 @@ comma-folded `Via` line (`stripTopVia`).
 
 These are not challenged; the source address identifies the sender.
 
-- **ACK** is accepted from the caller only. The first one marks the call
+- **ACK** is accepted from the caller, and from the callee for its own
+  re-INVITE. It is forwarded to the other side. The first one marks the call
   established and opens the relay sockets.
 - **BYE** is accepted from either party. It is forwarded to the registered
   contact of the Request-URI, falling back to the other leg. Media stops at

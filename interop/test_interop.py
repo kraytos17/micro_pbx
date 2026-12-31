@@ -19,9 +19,9 @@ import pytest
 
 from conftest import (
     INT,
-    ROOT,
     PBX_HOST,
     PBX_PORT,
+    ROOT,
     SILENT_PORT,
     UAC_PORT,
     UAS_PORT,
@@ -481,6 +481,26 @@ def test_pjsua_over_lan_address(tmp_path, logs_dir, pbx):
                    "removed on BYE response"):
         assert needle in text, f"no '{needle}' in {log_path}"
     assert "] error(" not in text
+
+
+@needs_pjsua
+def test_pjsua_callee_hold(pbx, logs_dir):
+    """The person who was called holds and resumes; each re-INVITE must be
+    answered, or the callee hangs up with 408 after 32s."""
+    answered = r"RX \d+ bytes Response msg 200/INVITE"
+    with pjsua(logs_dir, "pj5-bob", "bob", "bobpass", UAS_PORT, 4000,
+               "--auto-answer=200") as bob:
+        bob.wait_for("registration success")
+        with pjsua(logs_dir, "pj5-alice", "alice", "alicepass", UAC_PORT,
+                   20000, f"sip:bob@{PBX_HOST}:{PBX_PORT}") as alice:
+            alice.wait_for("state changed to CONFIRMED")
+            bob.wait_for("state changed to CONFIRMED")
+            bob.command("H")
+            bob.wait_for(answered, timeout=5)
+            bob.command("v")
+            bob.wait_for(answered, timeout=5, count=2)
+            alice.hang_up()
+            bob.wait_for("DISCONNECTED")
 
 
 # Must stay last: asserts the whole run left no error-level PBX log behind

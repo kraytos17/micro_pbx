@@ -268,24 +268,47 @@ pub const Pbx = struct {
     /// dialog is kept; otherwise it is torn down.
     fn timeoutInviteTxn(self: *Pbx, dlg: *call.Dialog, call_id: []const u8, resp_buf: []u8, comptime reinvite: bool) void {
         const call_ctx = &dlg.call;
-        const via = if (reinvite) (call_ctx.reinvite_via orelse return) else (call_ctx.caller_via orelse "");
-        const from = if (reinvite) (call_ctx.reinvite_from orelse "") else (call_ctx.caller_from orelse "");
-        const to = if (reinvite) (call_ctx.reinvite_to orelse "") else (call_ctx.caller_to orelse "");
-        const timeout_resp = proxy.buildTimeoutResponse(resp_buf, call_id, call_ctx.invite_cseq, via, from, to) catch |err| {
+        // Captured by pointer: failReinvite writes the outcome back.
+        const pending: ?*call.Reinvite = if (!reinvite) null else if (call_ctx.reinvite) |*r| r else return;
+        const via = if (pending) |r| r.via else (call_ctx.caller_via orelse "");
+        const from = if (pending) |r| r.from else (call_ctx.caller_from orelse "");
+        const to = if (pending) |r| r.to else (call_ctx.caller_to orelse "");
+        const cseq = if (pending) |r| r.cseq else call_ctx.invite_cseq;
+        const sender = if (pending) |r| r.sender else call_ctx.caller_addr;
+        const timeout_resp = proxy.buildTimeoutResponse(resp_buf, call_id, cseq, via, from, to) catch |err| {
             log.err("buildTimeoutResponse failed: {}", .{err});
             return;
         };
-        self.socket.sendTo(timeout_resp, call_ctx.caller_addr) catch |err| {
-            log.err("send 408 to caller failed: {}", .{err});
+        self.socket.sendTo(timeout_resp, sender) catch |err| {
+            log.err("send 408 failed: {}", .{err});
             return;
         };
-        if (reinvite) {
+        if (pending) |r| {
             log.info("call {s} re-INVITE timed out (408), dialog kept", .{call_id});
-            call_ctx.rejected_cseq = call_ctx.invite_cseq;
-            dlg.completeInviteTxn(std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds());
+            self.failReinvite(dlg, r);
         } else {
             log.info("call {s} terminated (408 Request Timeout)", .{call_id});
             self.dropCall(call_id);
+        }
+    }
+
+    /// Marks a re-INVITE as failed, so its sender's ACK is absorbed.
+    fn failReinvite(self: *Pbx, dlg: *call.Dialog, r: *call.Reinvite) void {
+        r.outcome = .failed;
+        if (r.from_callee) {
+            dlg.call.callee_rejected_cseq = r.cseq;
+        } else {
+            dlg.call.caller_rejected_cseq = r.cseq;
+        }
+        dlg.completeInviteTxn(std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds());
+    }
+
+    /// Records one side's media endpoint.
+    fn setMedia(self: *Pbx, call_id: []const u8, callee: bool, ip: std.Io.net.IpAddress, offer: call.Offer) void {
+        if (callee) {
+            self.rtp_sessions.setCallee(call_id, ip, offer.port, offer.payload_type);
+        } else {
+            self.rtp_sessions.setCaller(call_id, ip, offer.port, offer.payload_type);
         }
     }
 
@@ -429,14 +452,32 @@ pub const Pbx = struct {
             }
             try self.forwardNewInvite(req, from, contact, arena, resp_buf, fwd_buf);
         } else {
-            // Re-INVITEs ride the authenticated dialog, like BYE.
+            // Re-INVITEs ride the authenticated dialog, like BYE. Only the two
+            // parties may renegotiate: a re-INVITE moves media.
             if (dlg_ptr) |dlg| {
-                // Only the caller may renegotiate: a re-INVITE moves media.
-                if (dlg.call.state == .established and req.cseq_num > dlg.call.invite_cseq and dlg.call.isCaller(from)) {
-                    self.forwardReinvite(dlg, req.call_id, req, from, fwd_buf) catch |err| {
-                        log.err("forwardReinvite error: {}", .{err});
-                    };
-                    return;
+                const state = dlg.call.state;
+                if ((state == .established or state == .answered) and dlg.call.isParty(from)) {
+                    const from_callee = !dlg.call.isCaller(from);
+                    const last = if (from_callee) &dlg.call.callee_cseq else &dlg.call.invite_cseq;
+                    if (req.cseq_num > last.*) {
+                        const busy = state == .answered or
+                            (dlg.call.reinvite != null and dlg.call.reinvite.?.outcome == .pending);
+                        if (busy) {
+                            last.* = req.cseq_num;
+                            if (from_callee) {
+                                dlg.call.callee_rejected_cseq = req.cseq_num;
+                            } else {
+                                dlg.call.caller_rejected_cseq = req.cseq_num;
+                            }
+
+                            try proxy.sendResponse(&self.socket, from, resp_buf, 491, "Request Pending", req);
+                            return;
+                        }
+                        self.forwardReinvite(dlg, req.call_id, req, from, from_callee, fwd_buf) catch |err| {
+                            log.err("forwardReinvite error: {}", .{err});
+                        };
+                        return;
+                    }
                 }
             }
             // Absorbed silently: re-sending 100 feeds retransmit storms.
@@ -488,30 +529,35 @@ pub const Pbx = struct {
         ctx.invite_cseq = req.cseq_num;
     }
 
-    /// Forwards a caller's re-INVITE under a fresh branch, keeping the relay
-    /// ports and moving the caller's media endpoint immediately.
-    /// `invite_branch` keeps the original leg; `invite_cseq` advances.
-    fn forwardReinvite(self: *Pbx, dlg: *call.Dialog, call_id: []const u8, req: msg.Request, from: std.Io.net.IpAddress, fwd_buf: []u8) !void {
+    /// Forwards a re-INVITE to the other side under a fresh branch, keeping the
+    /// relay ports. `invite_branch` keeps the original leg.
+    fn forwardReinvite(self: *Pbx, dlg: *call.Dialog, call_id: []const u8, req: msg.Request, from: std.Io.net.IpAddress, from_callee: bool, fwd_buf: []u8) !void {
         const call_ctx = &dlg.call;
         const arena = self.scratch.allocator();
-        const callee = call_ctx.callee_contact_addr orelse {
+        const peer = if (from_callee) call_ctx.caller_addr else call_ctx.callee_contact_addr orelse {
             log.warn("re-INVITE for call with no callee contact", .{});
             return;
         };
 
         var invite_req = req;
+        var offer: ?call.Offer = null;
         if (req.content_type) |ct| {
             if (std.mem.eql(u8, ct, "application/sdp") and req.body.len > 0) {
                 if (sdp.parseSdp(req.body)) |media| {
-                    if (self.rtp_sessions.getSession(call_id)) |session| {
-                        self.rtp_sessions.setCaller(call_id, from, media.port, media.payload_type);
-                        invite_req.body = try sdp.rewriteSdp(req.body, self.advertisedIp(), session.relay_callee_port, arena);
-                    } else {
-                        const session = try self.rtp_sessions.createSession(call_id, media.port, from, media.payload_type);
-                        invite_req.body = try sdp.rewriteSdp(req.body, self.advertisedIp(), session.relay_callee_port, arena);
+                    // A call that started without SDP gets its session here.
+                    const session = if (self.rtp_sessions.getSession(call_id)) |s|
+                        s.*
+                    else if (!from_callee)
+                        try self.rtp_sessions.createSession(call_id, media.port, from, media.payload_type)
+                    else
+                        null;
+                    if (session) |s| {
+                        offer = .{ .port = media.port, .payload_type = media.payload_type };
+                        const relay_port = if (from_callee) s.relay_caller_port else s.relay_callee_port;
+                        invite_req.body = try sdp.rewriteSdp(req.body, self.advertisedIp(), relay_port, arena);
                     }
                 } else |_| {
-                    log.warn("could not parse caller SDP in re-INVITE", .{});
+                    log.warn("could not parse SDP in re-INVITE", .{});
                 }
             }
         }
@@ -519,25 +565,79 @@ pub const Pbx = struct {
         var branch_buf: [32]u8 = undefined;
         const branch = proxy.generateBranch(&branch_buf, self.io);
         const forwarded = try proxy.buildForwardedRequest(invite_req, self.pbx_addr, branch, fwd_buf);
-        try self.socket.sendTo(forwarded, callee);
+        const dialog_alloc = dlg.arena.allocator();
+        const pending: call.Reinvite = .{
+            .from_callee = from_callee,
+            .cseq = req.cseq_num,
+            .branch = try dialog_alloc.dupe(u8, branch),
+            .sender = from,
+            .via = try dialog_alloc.dupe(u8, req.via),
+            .from = try dialog_alloc.dupe(u8, req.from),
+            .to = try dialog_alloc.dupe(u8, req.to),
+            .offer = offer,
+        };
+
+        try self.socket.sendTo(forwarded, peer);
         const now_ms = std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds();
         dlg.completeInviteTxn(now_ms);
-        if (txn.makeTransaction(dlg.arena.allocator(), now_ms, branch, .INVITE, .invite, forwarded, callee)) |t| {
+        if (txn.makeTransaction(dialog_alloc, now_ms, branch, .INVITE, .invite, forwarded, peer)) |t| {
             dlg.invite_txn = t;
         } else |err| {
             log.warn("untracked re-INVITE leg under pressure: {}", .{err});
         }
 
-        const dialog_alloc = dlg.arena.allocator();
-        call_ctx.reinvite_via = dialog_alloc.dupe(u8, req.via) catch null;
-        call_ctx.reinvite_from = dialog_alloc.dupe(u8, req.from) catch null;
-        call_ctx.reinvite_to = dialog_alloc.dupe(u8, req.to) catch null;
-        call_ctx.invite_cseq = req.cseq_num;
+        call_ctx.reinvite = pending;
+        if (from_callee) {
+            call_ctx.callee_cseq = req.cseq_num;
+        } else {
+            call_ctx.invite_cseq = req.cseq_num;
+        }
         log.info("call {s} re-INVITE forwarded (CSeq {d})", .{ call_id, req.cseq_num });
     }
 
-    /// Forwards the caller's ACK, marks the call established and opens the
-    /// relay sockets.
+    /// Relays an answer to the pending re-INVITE back to its sender. The relay
+    /// takes both media endpoints only once the offer is accepted.
+    fn onReinviteResponse(
+        self: *Pbx,
+        dlg: *call.Dialog,
+        r: *call.Reinvite,
+        resp: msg.Response,
+        data: []u8,
+        from: std.Io.net.IpAddress,
+        fwd_buf: []u8,
+    ) !void {
+        switch (msg.ResponseClass.of(resp.status_code)) {
+            .provisional => {
+                dlg.provisionalInviteTxn(std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds());
+                if (resp.status_code != 100) try proxy.relayResponse(&self.socket, data, r.sender, fwd_buf);
+            },
+            .success => {
+                if (r.outcome == .pending) {
+                    log.info("call {s} re-INVITE answered ({d} {s})", .{ resp.call_id, resp.status_code, resp.reason_phrase });
+                    r.outcome = .accepted;
+                    if (r.offer) |offer| self.setMedia(resp.call_id, r.from_callee, r.sender, offer);
+                    dlg.completeInviteTxn(std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds());
+                }
+                if (self.rtp_sessions.getSession(resp.call_id)) |session| {
+                    if (resp.body.len > 0) {
+                        const media = try sdp.parseSdp(resp.body);
+                        self.setMedia(resp.call_id, !r.from_callee, from, .{ .port = media.port, .payload_type = media.payload_type });
+                        const relay_port = if (r.from_callee) session.relay_callee_port else session.relay_caller_port;
+                        return proxy.relayAnswer(&self.socket, data, resp.body, self.advertisedIp(), relay_port, r.sender, self.allocator, fwd_buf);
+                    }
+                }
+                try proxy.relayResponse(&self.socket, data, r.sender, fwd_buf);
+            },
+            .redirect, .client_error, .server_error, .global_error => {
+                log.info("call {s} re-INVITE rejected ({d} {s}), dialog kept", .{ resp.call_id, resp.status_code, resp.reason_phrase });
+                self.failReinvite(dlg, r);
+                try proxy.relayResponse(&self.socket, data, r.sender, fwd_buf);
+            },
+        }
+    }
+
+    /// Forwards an ACK to the other side, marks the call established and opens
+    /// the relay sockets. The callee may only ACK its own re-INVITE.
     fn onAck(
         self: *Pbx,
         req: msg.Request,
@@ -546,18 +646,26 @@ pub const Pbx = struct {
     ) !void {
         if (self.calls.getPtr(req.call_id)) |dlg| {
             const call_ctx = &dlg.call;
-            if (!call_ctx.isCaller(from)) {
-                log.warn("ACK for call {s} from non-caller {f}, dropping", .{ req.call_id, from });
+            const from_callee = !call_ctx.isCaller(from);
+            const own_reinvite = if (call_ctx.reinvite) |r| r.from_callee and r.cseq == req.cseq_num else false;
+            if (from_callee and !(call_ctx.isParty(from) and (own_reinvite or req.cseq_num == call_ctx.callee_rejected_cseq))) {
+                log.warn("ACK for call {s} from {f} not expected, dropping", .{ req.call_id, from });
                 return;
             }
-            // ACK for a failed re-INVITE: ours already went to the callee.
-            if (call_ctx.rejected_cseq != 0 and req.cseq_num == call_ctx.rejected_cseq) return;
+
+            // ACK for a failed re-INVITE: ours already went to the other side.
+            const rejected = if (from_callee) call_ctx.callee_rejected_cseq else call_ctx.caller_rejected_cseq;
+            if (rejected != 0 and req.cseq_num == rejected) return;
             if (call_ctx.state == .answered) {
                 call_ctx.state = .established;
                 log.info("call {s} established", .{req.call_id});
             }
 
-            const dest_addr = call_ctx.callee_contact_addr orelse call_ctx.caller_addr;
+            const dest_addr = if (from_callee)
+                call_ctx.caller_addr
+            else
+                call_ctx.callee_contact_addr orelse call_ctx.caller_addr;
+
             var branch_buf: [32]u8 = undefined;
             const branch = proxy.generateBranch(&branch_buf, self.io);
             proxy.handleAck(req, dest_addr, &self.reg, &self.socket, self.pbx_addr, branch, fwd_buf) catch |err| {
@@ -767,6 +875,16 @@ pub const Pbx = struct {
         const dest_addr = if (self.calls.get(resp.call_id)) |c| c.call.caller_addr else from;
         if (self.calls.getPtr(resp.call_id)) |dlg| {
             const call_ctx = &dlg.call;
+            if (resp.cseq_method == .INVITE) {
+                if (call_ctx.reinvite) |*r| {
+                    if (std.mem.eql(u8, r.branch, resp.via_branch)) {
+                        self.onReinviteResponse(dlg, r, resp, data, from, fwd_buf) catch |err| {
+                            log.err("re-INVITE response error: {}", .{err});
+                        };
+                        return;
+                    }
+                }
+            }
             switch (msg.ResponseClass.of(resp.status_code)) {
                 .provisional => {
                     if (resp.cseq_method == .INVITE and resp.cseq_num == call_ctx.invite_cseq) {
@@ -790,20 +908,11 @@ pub const Pbx = struct {
                             self.answerInvite(dlg, resp, data, from, dest_addr, fwd_buf, false);
                         } else if (call_ctx.state == .canceling) {
                             self.answerInvite(dlg, resp, data, from, dest_addr, fwd_buf, true);
-                        } else if (call_ctx.state == .answered) {
+                        } else if (call_ctx.state == .answered or call_ctx.state == .established) {
                             // Retransmitted 2xx: the caller may have lost the first.
                             proxy.handleResponse(resp, dest_addr, from, &self.socket, data, &self.rtp_sessions, self.advertisedIp(), self.allocator, fwd_buf) catch |err| {
                                 log.err("handleResponse 2xx retransmit: {}", .{err});
                             };
-                        } else if (call_ctx.state == .established) {
-                            // Re-INVITE answer: the transaction must complete,
-                            // or Timer B would later send a spurious 408.
-                            log.info("call {s} re-INVITE answered ({d} {s})", .{ resp.call_id, resp.status_code, resp.reason_phrase });
-                            call_ctx.callee_resp_addr = from;
-                            proxy.handleResponse(resp, dest_addr, from, &self.socket, data, &self.rtp_sessions, self.advertisedIp(), self.allocator, fwd_buf) catch |err| {
-                                log.err("handleResponse re-invite: {}", .{err});
-                            };
-                            dlg.completeInviteTxn(std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds());
                         }
                     } else {
                         // Not dest_addr: the callee may have sent the request.
@@ -818,17 +927,9 @@ pub const Pbx = struct {
                     }
                 },
                 .redirect, .client_error, .server_error, .global_error => {
-                    if (resp.cseq_method == .INVITE and call_ctx.state == .established) {
-                        // A failed re-INVITE leaves the call as it was; stale
-                        // CSeqs are ignored.
-                        if (resp.cseq_num != call_ctx.invite_cseq) return;
-                        log.info("call {s} re-INVITE rejected ({d} {s}), dialog kept", .{ resp.call_id, resp.status_code, resp.reason_phrase });
-                        call_ctx.rejected_cseq = resp.cseq_num;
-                        proxy.handleResponse(resp, dest_addr, from, &self.socket, data, &self.rtp_sessions, self.advertisedIp(), self.allocator, fwd_buf) catch |err| {
-                            log.err("handleResponse re-invite reject: {}", .{err});
-                        };
-                        dlg.completeInviteTxn(std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds());
-                    } else if (resp.status_code == 487 and call_ctx.state == .canceling) {
+                    // A stale failure must not end an established call.
+                    if (resp.cseq_method == .INVITE and call_ctx.state == .established) return;
+                    if (resp.status_code == 487 and call_ctx.state == .canceling) {
                         call_ctx.state = .terminated;
                         log.info("call {s} terminated (487)", .{resp.call_id});
                         self.settleFailedInvite(dlg, resp, data, from, dest_addr, fwd_buf, "487");
@@ -1800,8 +1901,9 @@ test "e2e re-INVITE established forwards and updates caller leg" {
     try std.testing.expectEqualStrings(orig_branch, dlg.call.invite_branch.?);
     try std.testing.expectEqual(@as(u32, 3), dlg.call.invite_cseq);
     try std.testing.expect(dlg.invite_txn != null);
+    // The relay keeps the old endpoint until the offer is accepted.
     const session = server.rtp_sessions.getSession(call_id).?;
-    try std.testing.expectEqual(@as(u16, 20002), session.caller_rtp_port);
+    try std.testing.expectEqual(@as(u16, 20000), session.caller_rtp_port);
 }
 
 test "e2e established same-branch duplicate absorbs" {
@@ -1875,14 +1977,15 @@ test "e2e 200-to-reinvite keeps established, completes txn" {
     try server.onInvite(re_req, test_alice_addr, &resp_buf, &fwd_buf);
     try std.testing.expect(server.calls.get(call_id).?.invite_txn != null);
 
-    try deliverResponse(&server, "SIP/2.0 200 OK\r\n" ++
-        "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKre200resp\r\n" ++
+    var raw: [512]u8 = undefined;
+    try deliverResponse(&server, try std.fmt.bufPrint(&raw, "SIP/2.0 200 OK\r\n" ++
+        "Via: SIP/2.0/UDP 127.0.0.1:5060;branch={s}\r\n" ++
         "From: <sip:alice@127.0.0.1:5060>;tag=aliceTag\r\n" ++
         "To: <sip:bob@127.0.0.1:5060>;tag=bobTag\r\n" ++
         "Call-ID: call-re200\r\n" ++
         "CSeq: 3 INVITE\r\n" ++
         "Content-Length: 0\r\n" ++
-        "\r\n", test_bob_addr, &fwd_buf);
+        "\r\n", .{server.calls.get(call_id).?.call.reinvite.?.branch}), test_bob_addr, &fwd_buf);
     const dlg = server.calls.getPtr(call_id).?;
     try std.testing.expect(dlg.call.state == .established);
     try std.testing.expect(dlg.invite_txn.?.state == .completed);
@@ -2390,6 +2493,91 @@ test "e2e rejected re-INVITE keeps the call and its media" {
         "Content-Length: 0\r\n\r\n");
     try p.server.onAck(ack, p.alice_addr, &p.fwd_buf);
     try Peers.expectSilence(&p.bob);
+}
+
+test "e2e callee re-INVITE goes to the caller, and its answer and ACK come back" {
+    var p: Peers = undefined;
+    try p.init("c-hold");
+    defer p.deinit();
+
+    try p.reply("200 OK", "c-hold", 1, test_answer_sdp);
+    _ = try p.atAlice();
+    p.server.calls.getPtr("c-hold").?.call.state = .established;
+
+    const template = "{s} sip:alice@127.0.0.1:5060 SIP/2.0\r\n" ++
+        "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKhold{d}\r\n" ++
+        "From: <sip:bob@127.0.0.1:5060>;tag=bobTag\r\n" ++
+        "To: <sip:alice@127.0.0.1:5060>;tag=aliceTag\r\n" ++
+        "Call-ID: c-hold\r\n" ++
+        "CSeq: {d} {s}\r\n" ++
+        "Content-Type: application/sdp\r\n" ++
+        "Content-Length: {d}\r\n\r\n{s}";
+    const offer = "v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio 4002 RTP/AVP 0\r\na=sendonly\r\n";
+    var raw: [1024]u8 = undefined;
+    var buf: [1024]u8 = undefined;
+
+    // A rejected offer (CSeq 1), then an accepted one (CSeq 2).
+    for ([_]u32{ 1, 2 }) |cseq| {
+        const invite = try parseRequest(try std.fmt.bufPrint(&raw, template, .{ "INVITE", cseq, cseq, "INVITE", offer.len, offer }));
+        try p.server.onInvite(invite, p.bob_addr, &p.resp_buf, &p.fwd_buf);
+        const session = p.server.rtp_sessions.getSession("c-hold").?;
+        var port_buf: [32]u8 = undefined;
+        const to_alice = try std.fmt.bufPrint(&port_buf, "m=audio {d} ", .{session.relay_caller_port});
+        try std.testing.expect(std.mem.find(u8, try p.atAlice(), to_alice) != null);
+
+        const branch = p.server.calls.get("c-hold").?.call.reinvite.?.branch;
+        const status = if (cseq == 1) "488 Not Acceptable Here" else "200 OK";
+        const body = if (cseq == 1) "" else test_answer_sdp;
+        try deliverResponse(&p.server, try std.fmt.bufPrint(&buf, "SIP/2.0 {s}\r\n" ++
+            "Via: SIP/2.0/UDP 127.0.0.1:5060;branch={s}\r\n" ++
+            "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKhold{d}\r\n" ++
+            "From: <sip:bob@127.0.0.1:5060>;tag=bobTag\r\n" ++
+            "To: <sip:alice@127.0.0.1:5060>;tag=aliceTag\r\n" ++
+            "Call-ID: c-hold\r\n" ++
+            "CSeq: {d} INVITE\r\n" ++
+            "Content-Type: application/sdp\r\n" ++
+            "Content-Length: {d}\r\n\r\n{s}", .{ status, branch, cseq, cseq, body.len, body }), p.alice_addr, &p.fwd_buf);
+        if (cseq == 1) try std.testing.expect(std.mem.startsWith(u8, try p.atAlice(), "ACK "));
+        try std.testing.expect(std.mem.startsWith(u8, try p.atBob(), if (cseq == 1) "SIP/2.0 488 " else "SIP/2.0 200 "));
+        try std.testing.expectEqual(@as(u16, if (cseq == 1) 4000 else 4002), p.server.rtp_sessions.getSession("c-hold").?.callee_rtp_port);
+
+        const ack = try parseRequest(try std.fmt.bufPrint(&raw, template, .{ "ACK", cseq, cseq, "ACK", 0, "" }));
+        try p.server.onAck(ack, p.bob_addr, &p.fwd_buf);
+        if (cseq == 1) {
+            try Peers.expectSilence(&p.alice);
+        } else {
+            try std.testing.expect(std.mem.startsWith(u8, try p.atAlice(), "ACK "));
+        }
+    }
+}
+
+test "e2e callee re-INVITE timeout sends 408 to the callee" {
+    var p: Peers = undefined;
+    try p.init("c-hold408");
+    defer p.deinit();
+
+    try p.reply("200 OK", "c-hold408", 1, test_answer_sdp);
+    _ = try p.atAlice();
+    p.server.calls.getPtr("c-hold408").?.call.state = .established;
+
+    const invite = try parseRequest("INVITE sip:alice@127.0.0.1:5060 SIP/2.0\r\n" ++
+        "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKlate\r\n" ++
+        "From: <sip:bob@127.0.0.1:5060>;tag=bobTag\r\n" ++
+        "To: <sip:alice@127.0.0.1:5060>;tag=aliceTag\r\n" ++
+        "Call-ID: c-hold408\r\n" ++
+        "CSeq: 7 INVITE\r\n" ++
+        "Content-Length: 0\r\n\r\n");
+    try p.server.onInvite(invite, p.bob_addr, &p.resp_buf, &p.fwd_buf);
+    _ = try p.atAlice();
+
+    const t = &p.server.calls.getPtr("c-hold408").?.invite_txn.?;
+    t.created_at_ms -= txn.timer_b_ms + 1;
+    t.next_fire_at_ms = 0;
+    p.server.handleTimeout();
+    const got = try p.atBob();
+    try std.testing.expect(std.mem.startsWith(u8, got, "SIP/2.0 408 "));
+    try std.testing.expect(std.mem.find(u8, got, "CSeq: 7 INVITE\r\n") != null);
+    try std.testing.expect(p.server.calls.get("c-hold408").?.call.reinvite.?.outcome == .failed);
 }
 
 test "e2e in-dialog requests from a stranger are ignored" {

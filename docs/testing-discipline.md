@@ -36,6 +36,7 @@ The `pjsua_*` scenarios are skipped when `pjsua` (from pjproject) is not on the
 | `pjsua_to_pjsua` | two real user agents; hang-up from either side goes through the PBX |
 | `pjsua_cancel` | a real caller cancels while the callee rings |
 | `pjsua_over_lan_address` | a call with `--bind` on the machine's LAN address |
+| `pjsua_callee_hold` | the callee holds and resumes |
 | `garbage_datagrams_ignored` | malformed input does not disturb the PBX |
 | `no_errors` | the PBX logged no errors during the run |
 

@@ -176,18 +176,34 @@ pub fn handleResponse(
             if (resp.body.len > 0) {
                 const callee_sdp = try sdp.parseSdp(resp.body);
                 rtp_sessions.setCallee(resp.call_id, callee_addr, callee_sdp.port, callee_sdp.payload_type);
-                const rewritten_sdp = try sdp.rewriteSdp(resp.body, media_ip, session.relay_caller_port, allocator);
-                defer allocator.free(rewritten_sdp);
-
-                const rewritten_buf = try buildResponseWithSdp(buf, rewritten_sdp, fwd_buf);
-                try socket.sendTo(rewritten_buf, caller_addr);
-                return;
+                return relayAnswer(socket, buf, resp.body, media_ip, session.relay_caller_port, caller_addr, allocator, fwd_buf);
             }
         }
     }
 
     const stripped = stripTopVia(buf, fwd_buf);
     try socket.sendTo(stripped, caller_addr);
+}
+
+/// Sends the response `raw` to `dest` with its SDP `body` pointed at the relay.
+pub fn relayAnswer(
+    socket: *transport.UdpSocket,
+    raw: []const u8,
+    body: []const u8,
+    media_ip: []const u8,
+    relay_port: u16,
+    dest: std.Io.net.IpAddress,
+    allocator: std.mem.Allocator,
+    fwd_buf: []u8,
+) !void {
+    const rewritten = try sdp.rewriteSdp(body, media_ip, relay_port, allocator);
+    defer allocator.free(rewritten);
+    try socket.sendTo(try buildResponseWithSdp(raw, rewritten, fwd_buf), dest);
+}
+
+/// Sends the response `raw` to `dest` without the PBX's Via.
+pub fn relayResponse(socket: *transport.UdpSocket, raw: []const u8, dest: std.Io.net.IpAddress, fwd_buf: []u8) !void {
+    try socket.sendTo(stripTopVia(raw, fwd_buf), dest);
 }
 
 /// Answers 100 and forwards the INVITE to `contact`. The returned `branch`

@@ -1,5 +1,6 @@
 """Runs a pjsua user agent against the PBX for the interop suite."""
 
+import re
 import shutil
 import subprocess
 import time
@@ -15,15 +16,16 @@ class Pjsua:
         self.proc = proc
         self.log_path = log_path
 
-    def wait_for(self, needle, timeout=10):
+    def wait_for(self, pattern, timeout=10, count=1):
+        """Wait until the log matches the regex `pattern` `count` times."""
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if (self.log_path.exists()
-                    and needle in self.log_path.read_text(errors="replace")):
+            if (self.log_path.exists() and len(re.findall(
+                    pattern, self.log_path.read_text(errors="replace"))) >= count):
                 return
             assert self.proc.poll() is None, f"pjsua exited, see {self.log_path}"
             time.sleep(0.1)
-        raise AssertionError(f"no '{needle}' in {self.log_path}")
+        raise AssertionError(f"no '{pattern}' x{count} in {self.log_path}")
 
     def command(self, line):
         self.proc.stdin.write(f"{line}\n".encode())

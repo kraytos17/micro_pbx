@@ -24,8 +24,9 @@ MD5 is used because SIP clients expect it.
 - **No transport security.** SIP and RTP are plain UDP, and the PBX listens on
   all interfaces. An observer can read everything and attack weak passwords
   offline. Run it only on a trusted network.
-- **In-dialog requests are identified by source address alone.** ACK, CANCEL
-  and re-INVITE must come from the caller, BYE from the caller or callee. UDP
+- **In-dialog requests are identified by source address alone.** CANCEL must
+  come from the caller; BYE and re-INVITE from either party; ACK from the caller,
+  or from the callee for its own re-INVITE. UDP
   source addresses can be spoofed.
 - **Responses** are not checked for their source address.
 - **Identity on calls:** the `From` header of an INVITE is not tied to the

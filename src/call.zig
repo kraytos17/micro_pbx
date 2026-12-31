@@ -22,6 +22,27 @@ pub const CallState = enum {
     terminated,
 };
 
+/// The media endpoint an SDP offered.
+pub const Offer = struct { port: u16, payload_type: u7 };
+
+/// The latest re-INVITE on a dialog, from either side. Slices are owned by the
+/// dialog arena.
+pub const Reinvite = struct {
+    from_callee: bool,
+    cseq: u32,
+    /// The PBX's Via branch on the forwarded request.
+    branch: []const u8,
+    /// Where the request came from; the answer goes back there.
+    sender: std.Io.net.IpAddress,
+    /// Via, From and To of the request, for a 408.
+    via: []const u8,
+    from: []const u8,
+    to: []const u8,
+    /// Applied to the relay only if the other side accepts.
+    offer: ?Offer,
+    outcome: enum { pending, accepted, failed } = .pending,
+};
+
 /// Per-dialog context used to route ACK/BYE/CANCEL between caller and callee.
 pub const Call = struct {
     /// Current lifecycle phase.
@@ -40,17 +61,15 @@ pub const Call = struct {
     caller_from: ?[]u8 = null,
     /// Owned copy of the INVITE's To, for a 408.
     caller_to: ?[]u8 = null,
-    /// CSeq number of the INVITE.
+    /// Highest INVITE CSeq from the caller. Each side numbers its own requests.
     invite_cseq: u32 = 0,
-    /// Via of the latest re-INVITE, for a 408. Arena-owned until teardown.
-    reinvite_via: ?[]u8 = null,
-    /// From of the latest re-INVITE. Arena-owned.
-    reinvite_from: ?[]u8 = null,
-    /// To of the latest re-INVITE. Arena-owned.
-    reinvite_to: ?[]u8 = null,
-    /// CSeq of the last failed re-INVITE, or 0. The PBX ACKed the callee itself,
-    /// so the caller's ACK for it is not forwarded.
-    rejected_cseq: u32 = 0,
+    /// Highest INVITE CSeq from the callee, or 0.
+    callee_cseq: u32 = 0,
+    reinvite: ?Reinvite = null,
+    /// CSeq of each side's last failed re-INVITE, or 0. The PBX ACKs failures
+    /// itself, so that side's ACK for it is not forwarded.
+    caller_rejected_cseq: u32 = 0,
+    callee_rejected_cseq: u32 = 0,
 
     /// Reports whether `from` is the caller. In-dialog requests are
     /// unauthenticated, so the source address identifies the sender.

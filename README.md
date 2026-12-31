@@ -11,7 +11,7 @@ traversal or encryption.
 
 - REGISTER, INVITE, ACK, BYE, CANCEL, OPTIONS and MESSAGE
 - Digest authentication for registration and calls
-- Call setup, cancel, hang-up from either side and caller-initiated re-INVITE
+- Call setup, cancel, hang-up and hold from either side
 - RTP media relayed through the PBX
 - IPv4 and UDP only; no TLS or SRTP
 
