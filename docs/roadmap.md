@@ -3,6 +3,16 @@
 Deferred work. Each item states the prerequisite and how to verify it's
 done. Last reviewed: 2026-10-11 (all items open).
 
+## Known bugs (found 2026-12-31)
+
+Fix before the pjsua leg. Each is done when a test covers it.
+
+- A rejected re-INVITE keeps the call, but the relay already points at the
+  caller's newly offered media port instead of the previous one.
+- REGISTER doesn't require the To user to match the authenticated user.
+- BYE and CANCEL are accepted from any source address.
+- `127.0.0.1` is hardcoded in Via and SDP (needs an advertised address).
+
 ## Protocol features
 
 ### Re-INVITE / hold-resume / session timers — caller-initiated done

@@ -17,6 +17,7 @@ fn nowMs(io: Io) i64 {
 pub const t1_ms: u32 = 500; // RTT estimate
 pub const t2_ms: u32 = 4000; // Maximum retransmit interval
 pub const timer_b_ms: u32 = 32000; // INVITE client timeout
+pub const timer_c_ms: u32 = 181_000; // Ring limit after a provisional (must exceed 3 min)
 pub const timer_f_ms: u32 = 32000; // Non-INVITE client timeout
 pub const timer_d_ms: u32 = 32000; // Wait time for response retransmit
 
@@ -84,6 +85,8 @@ pub const Transaction = struct {
     /// §17.1.1.2/§17.1.2.2) — not after N retransmits, which backoff would
     /// stretch to minutes.
     created_at_ms: i64,
+    /// A 1xx arrived: the peer has the INVITE, so it may be CANCELled.
+    provisional: bool = false,
 };
 
 /// A single firing timer: the request bytes to resend and where to send them.
@@ -143,6 +146,12 @@ pub fn tickOne(now_ms: i64, id: TransactionId, txn: *Transaction) ?TickEvent {
             txn.state = .terminated;
         }
         return null;
+    }
+    // After a provisional nothing is retransmitted; only Timer C remains.
+    if (txn.state == .proceeding) {
+        if (now_ms < txn.next_fire_at_ms) return null;
+        txn.state = .terminated;
+        return .{ .expired = id };
     }
     // Timer B/F lapse ends the transaction regardless of schedule: with
     // capped backoff the next retransmit can sit past the 64*T1 deadline.

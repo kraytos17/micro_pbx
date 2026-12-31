@@ -37,6 +37,10 @@
     ]]>
   </send>
 
+  <!-- The PBX acknowledges the 487 hop by hop. -->
+  <recv request="ACK" timeout="8000">
+  </recv>
+
   <pause milliseconds="500"/>
 
   <!-- End of call. -->

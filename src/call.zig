@@ -37,6 +37,9 @@ pub const Call = struct {
     reinvite_via: ?[]u8 = null,
     reinvite_from: ?[]u8 = null,
     reinvite_to: ?[]u8 = null,
+    /// CSeq of the last failed re-INVITE. The PBX ACKed the callee itself,
+    /// so the caller's ACK for it is not forwarded. 0 = none.
+    rejected_cseq: u32 = 0,
 };
 
 /// One dialog: call state plus its client transaction, sharing one arena
@@ -53,6 +56,16 @@ pub const Dialog = struct {
     pub fn storeInviteResponse(self: *Dialog, response: []const u8) !void {
         if (self.invite_txn) |*t| {
             t.response_buf = try self.arena.allocator().dupe(u8, response);
+        }
+    }
+
+    /// A 1xx stops Timer A/B and (re)starts the Timer C ring limit.
+    pub fn provisionalInviteTxn(self: *Dialog, now_ms: i64) void {
+        if (self.invite_txn) |*t| {
+            if (t.state != .trying and t.state != .proceeding) return;
+            t.state = .proceeding;
+            t.provisional = true;
+            t.next_fire_at_ms = now_ms + txn.timer_c_ms;
         }
     }
 

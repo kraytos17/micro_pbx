@@ -52,7 +52,20 @@ an unanswered re-leg 408s without teardown (branch compared, dialog kept).
 Re-ACKs only forward — relay sockets open once (`== null` guard), or every
 re-ACK would rebind held ports into the error log.
 
-## Responses (`handleResponse`, `src/pbx.zig:725`)
+## MESSAGE and OPTIONS
+OPTIONS is answered by the PBX (200 if the target is registered, else 404)
+and never forwarded. MESSAGE gets an immediate 200 and is forwarded with a
+new PBX Via; the callee's response is dropped, so delivery is not confirmed
+to the sender.
+
+## Responses (`handleResponse`, `src/pbx.zig`)
+Any 1xx to the current INVITE stops retransmits and Timer B and starts the
+181s ring limit (Timer C); on expiry the callee is CANCELled and the caller
+408d. Every non-2xx INVITE final is ACKed to the callee by the PBX itself,
+with or without a dialog. A failed re-INVITE keeps the dialog. All teardown
+goes through `dropCall`, which also frees the RTP session. A relayed 2xx
+with SDP keeps the callee's headers; only the top Via, body and
+Content-Length change.
 1. CANCEL responses terminate here (caller was already answered, `:733`).
 2. `dest_addr` defaults to the caller (`:740`): correct for every
    INVITE answer (100 excepted: the caller already got its own Trying;

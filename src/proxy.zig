@@ -11,23 +11,28 @@ const transport = @import("transport.zig");
 
 const log = std.log.scoped(.proxy);
 
-/// Handles a MESSAGE request, forwarding it if the destination is registered.
+/// Handles a MESSAGE request: answers 200 and forwards it if the destination
+/// is registered. The callee's response is dropped by the caller of this, so
+/// the 200 means "accepted", not "delivered".
 pub fn handleMessage(
     req: msg.Request,
     from_addr: std.Io.net.IpAddress,
     registrar: *reg.Registrar,
     socket: *transport.UdpSocket,
+    pbx_addr: std.Io.net.IpAddress,
+    branch: []const u8,
     resp_buf: []u8,
-    fwd_data: []const u8,
+    fwd_buf: []u8,
 ) !void {
-    const dest_aor = extractUri(req.request_uri);
-    const contact = registrar.lookup(dest_aor);
-    if (contact) |c| {
-        try sendResponse(socket, from_addr, resp_buf, 200, "OK", req);
-        try socket.sendTo(fwd_data, c.address);
-    } else {
-        try sendResponse(socket, from_addr, resp_buf, 404, "Not Found", req);
+    if ((req.max_forwards orelse 70) == 0) {
+        return sendResponse(socket, from_addr, resp_buf, 483, "Too Many Hops", req);
     }
+    const contact = registrar.lookup(extractUri(req.request_uri)) orelse
+        return sendResponse(socket, from_addr, resp_buf, 404, "Not Found", req);
+    // Build before answering: a message too big to forward must not get a 200.
+    const forwarded = try buildForwardedRequest(req, pbx_addr, branch, fwd_buf);
+    try sendResponse(socket, from_addr, resp_buf, 200, "OK", req);
+    try socket.sendTo(forwarded, contact.address);
 }
 
 /// Handles an OPTIONS request, responding 200 or 404 based on registration.
@@ -37,14 +42,9 @@ pub fn handleOptions(
     registrar: *reg.Registrar,
     socket: *transport.UdpSocket,
     resp_buf: []u8,
-    fwd_buf: []u8,
 ) !void {
-    const dest_aor = extractUri(req.request_uri);
-    const contact = registrar.lookup(dest_aor);
-    if (contact) |c| {
+    if (registrar.lookup(extractUri(req.request_uri)) != null) {
         try sendResponse(socket, from_addr, resp_buf, 200, "OK", req);
-        const forwarded = try buildOptionsRequest(req, c.address, fwd_buf);
-        try socket.sendTo(forwarded, c.address);
     } else {
         try sendResponse(socket, from_addr, resp_buf, 404, "Not Found", req);
     }
@@ -132,7 +132,7 @@ fn emit(w: *std.Io.Writer, comptime format: []const u8, args: anytype) error{Buf
     w.print(format, args) catch return error.BufferTooSmall;
 }
 
-fn buildCancelRequest(
+pub fn buildCancelRequest(
     req: msg.Request,
     pbx_addr: std.Io.net.IpAddress,
     invite_branch: []const u8,
@@ -169,7 +169,7 @@ pub fn handleResponse(
                 const rewritten_sdp = try sdp.rewriteSdp(resp.body, "127.0.0.1", session.relay_caller_port, allocator);
                 defer allocator.free(rewritten_sdp);
 
-                const rewritten_buf = try buildResponseWithSdp(resp, fwd_buf, rewritten_sdp, false);
+                const rewritten_buf = try buildResponseWithSdp(buf, rewritten_sdp, fwd_buf);
                 try socket.sendTo(rewritten_buf, caller_addr);
                 return;
             }
@@ -385,54 +385,47 @@ pub fn buildForwardedRequest(
     return w.buffered();
 }
 
-fn buildOptionsRequest(req: msg.Request, dest_addr: std.Io.net.IpAddress, buf: []u8) ![]u8 {
+/// Relays a response with a replaced SDP body: every header the callee sent
+/// survives except our top Via and Content-Length.
+fn buildResponseWithSdp(raw: []const u8, sdp_body: []const u8, buf: []u8) ![]u8 {
+    // Stripping only shrinks, and raw is bounded by the receive buffer.
+    var stripped_buf: [4096]u8 = undefined;
+    const stripped = stripTopVia(raw, &stripped_buf);
+    const head_end = std.mem.find(u8, stripped, "\r\n\r\n") orelse return error.MalformedResponse;
+
     var w = std.Io.Writer.fixed(buf);
-    try emit(&w, "OPTIONS {s} SIP/2.0\r\n", .{req.request_uri});
-
-    const via_proto = "SIP/2.0/UDP";
-    try emit(&w, "Via: {s} {d}.{d}.{d}.{d}:{d}\r\n", .{ via_proto, dest_addr.ip4.bytes[0], dest_addr.ip4.bytes[1], dest_addr.ip4.bytes[2], dest_addr.ip4.bytes[3], dest_addr.ip4.port });
-
-    try emit(&w, "From: {s}\r\n", .{req.from});
-    try emit(&w, "To: {s}\r\n", .{req.to});
-    try emit(&w, "Call-ID: {s}\r\n", .{req.call_id});
-    try emit(&w, "CSeq: {d} {s}\r\n", .{ req.cseq_num, req.cseq_method.toSlice() });
-    try emit(&w, "Allow: INVITE, ACK, CANCEL, OPTIONS, BYE, REGISTER, MESSAGE\r\n", .{});
-    try emit(&w, "Content-Length: 0\r\n", .{});
-    try emit(&w, "\r\n", .{});
+    var lines = std.mem.splitSequence(u8, stripped[0..head_end], "\r\n");
+    while (lines.next()) |line| {
+        if (std.mem.findScalar(u8, line, ':')) |colon| {
+            const name = std.mem.trim(u8, line[0..colon], " ");
+            if (std.ascii.eqlIgnoreCase(name, "content-length") or std.ascii.eqlIgnoreCase(name, "l")) continue;
+        }
+        try emit(&w, "{s}\r\n", .{line});
+    }
+    try emit(&w, "Content-Length: {d}\r\n\r\n", .{sdp_body.len});
+    w.writeAll(sdp_body) catch return error.BufferTooSmall;
     return w.buffered();
 }
 
-fn buildResponseWithSdp(
-    resp: msg.Response,
-    buf: []u8,
-    sdp_body: []const u8,
-    include_via: bool,
-) ![]u8 {
+/// ACK for a non-2xx INVITE final (RFC 3261 17.1.1.3). The PBX is the client
+/// of that leg, so it acknowledges hop by hop, reusing the branch from the
+/// response's top Via. Needs no dialog, so retransmitted finals are ACKed too.
+pub fn buildErrorAck(resp: msg.Response, buf: []u8) ![]u8 {
+    var vias = std.mem.splitScalar(u8, resp.via, ',');
+    var uri = extractUri(resp.to);
+    if (std.mem.findScalar(u8, resp.to, '<') == null) {
+        uri = uri[0 .. std.mem.findScalar(u8, uri, ';') orelse uri.len];
+    }
+
     var w = std.Io.Writer.fixed(buf);
-    try emit(&w, "SIP/2.0 {d} {s}\r\n", .{ resp.status_code, resp.reason_phrase });
-    if (include_via) {
-        try emit(&w, "Via: {s}\r\n", .{resp.via});
-    }
-
+    try emit(&w, "ACK {s} SIP/2.0\r\n", .{uri});
+    try emit(&w, "Via: {s}\r\n", .{vias.first()});
+    try emit(&w, "Max-Forwards: 70\r\n", .{});
     try emit(&w, "From: {s}\r\n", .{resp.from});
-    try emit(&w, "To: {s}", .{resp.to});
-    if (resp.to_tag) |tag| {
-        try emit(&w, ";tag={s}", .{tag});
-    }
-
-    try emit(&w, "\r\n", .{});
+    try emit(&w, "To: {s}\r\n", .{resp.to});
     try emit(&w, "Call-ID: {s}\r\n", .{resp.call_id});
-    try emit(&w, "CSeq: {d} {s}\r\n", .{ resp.cseq_num, resp.cseq_method.toSlice() });
-    if (resp.contact) |c| {
-        try emit(&w, "Contact: {s}\r\n", .{c});
-    }
-
-    try emit(&w, "Content-Type: application/sdp\r\n", .{});
-    try emit(&w, "Content-Length: {d}\r\n", .{sdp_body.len});
-    try emit(&w, "\r\n", .{});
-    if (sdp_body.len > 0) {
-        w.writeAll(sdp_body) catch return error.BufferTooSmall;
-    }
+    try emit(&w, "CSeq: {d} ACK\r\n", .{resp.cseq_num});
+    try emit(&w, "Content-Length: 0\r\n\r\n", .{});
     return w.buffered();
 }
 

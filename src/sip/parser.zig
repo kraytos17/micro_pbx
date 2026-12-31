@@ -74,6 +74,8 @@ fn parseResponse(
 
     const status_code = std.fmt.parseInt(u16, status_str, 10) catch return error.MalformedStartLine;
     const reason_start = status_str.len + 1 + version.len + 1;
+    // The SP after the status code is mandatory, even with an empty reason.
+    if (reason_start > start.len) return error.MalformedStartLine;
     const reason_end = std.mem.find(u8, start, "\r\n") orelse start.len;
     const reason = std.mem.trim(u8, start[reason_start..reason_end], " ");
     var resp = msg.Response{
@@ -106,6 +108,8 @@ fn parseRequestHeaders(out: *msg.Request, lines: *std.mem.SplitIterator(u8, .seq
         const value = std.mem.trim(u8, line[colon + 1 ..], " ");
 
         var key_lower_buf: [64]u8 = undefined;
+        // No header we read is this long; lowerString asserts it fits.
+        if (key.len > key_lower_buf.len) continue;
         const key_lower = std.ascii.lowerString(&key_lower_buf, key);
         if (std.mem.eql(u8, key_lower, "via") or std.mem.eql(u8, key_lower, "v")) {
             if (out.via.len == 0) {
@@ -148,6 +152,8 @@ fn parseResponseHeaders(out: *msg.Response, lines: *std.mem.SplitIterator(u8, .s
         const value = std.mem.trim(u8, line[colon + 1 ..], " ");
 
         var key_lower_buf: [64]u8 = undefined;
+        // No header we read is this long; lowerString asserts it fits.
+        if (key.len > key_lower_buf.len) continue;
         const key_lower = std.ascii.lowerString(&key_lower_buf, key);
         if (std.mem.eql(u8, key_lower, "via") or std.mem.eql(u8, key_lower, "v")) {
             if (out.via.len == 0) {
@@ -235,6 +241,21 @@ test "parse REGISTER request" {
     try std.testing.expectEqualStrings("xyz", req.from_tag);
     try std.testing.expectEqual(@as(u32, 1), req.cseq_num);
     try std.testing.expectEqual(@as(?u32, 3600), req.expires);
+}
+
+test "parse skips over-long header names" {
+    const name: [65]u8 = @splat('X');
+    const long = name ++ ": 1\r\n";
+    const req = (try parse("OPTIONS sip:pbx SIP/2.0\r\n" ++ long ++ "Call-ID: a\r\n\r\n")).request;
+    try std.testing.expectEqualStrings("a", req.call_id);
+    const resp = (try parse("SIP/2.0 200 OK\r\n" ++ long ++ "Call-ID: b\r\n\r\n")).response;
+    try std.testing.expectEqualStrings("b", resp.call_id);
+}
+
+test "parse status line without reason" {
+    try std.testing.expectError(error.MalformedStartLine, parse("SIP/2.0 200\r\n\r\n"));
+    const resp = (try parse("SIP/2.0 200 \r\n\r\n")).response;
+    try std.testing.expectEqualStrings("", resp.reason_phrase);
 }
 
 test "parse INVITE request" {
