@@ -16,6 +16,9 @@ The `pjsua_*` scenarios are skipped when `pjsua` (from pjproject) is not on the
 [--run-slow]` works too. Logs are written to `interop/logs/<timestamp>/`, with
 `interop/logs/latest` pointing at the newest run.
 
+GitHub Actions (`.github/workflows/ci.yml`) runs the format check and unit tests
+on every push and pull request. It does not run the interop suite.
+
 ## Interop scenarios
 
 | Scenario | Checks |

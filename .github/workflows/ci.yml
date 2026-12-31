@@ -1,0 +1,19 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      # The Zig version comes from minimum_zig_version in build.zig.zon.
+      - uses: mlugg/setup-zig@v2
+      - run: zig fmt --check src build.zig
+      - run: zig build test --summary all
