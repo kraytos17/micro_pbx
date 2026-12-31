@@ -315,6 +315,28 @@ def test_pjsua_busy_phone_rejects_a_second_caller(logs_dir, pbx):
 
 @pytest.mark.slow
 @needs_pjsua
+def test_pjsua_session_timer_keeps_and_then_expires_a_call(logs_dir, pbx):
+    """Refreshes carry a 90s session past its end; dead phones let it lapse."""
+    timer = ("--use-timer=1", "--timer-se=90", "--timer-min-se=90")
+    with agent(logs_dir, "m4-bob", "bob", 1, "--auto-answer=200", *timer) as bob:
+        bob.wait_for("registration success")
+        with agent(logs_dir, "m4-alice", "alice", 0, *timer,
+                   "sip:bob@127.0.0.1:5060") as alice:
+            alice.wait_for(CONFIRMED)
+            bob.wait_for(CONFIRMED)
+            with expect_log_growth(logs_dir, "UPDATE answered"):
+                time.sleep(100)
+            assert "is DISCONNECTED" not in alice.text()
+            assert "is DISCONNECTED" not in bob.text()
+            with expect_log_growth(logs_dir, "removed, session expired"):
+                for phone in (alice, bob):
+                    phone.proc.kill()
+                    phone.proc.wait()
+                time.sleep(95)
+
+
+@pytest.mark.slow
+@needs_pjsua
 def test_pjsua_phone_vanishes_mid_call(logs_dir, pbx):
     """The other side hangs up on a dead phone; the dialog is still freed."""
     with agent(logs_dir, "m3-bob", "bob", 1, "--auto-answer=200") as bob:

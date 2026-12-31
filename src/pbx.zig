@@ -168,6 +168,9 @@ pub const Pbx = struct {
                         .MESSAGE => self.onMessage(req, result.from, &resp_buf, &fwd_buf) catch |err| {
                             log.err("handleMessage error: {}", .{err});
                         },
+                        .UPDATE => self.onUpdate(req, result.from, &resp_buf, &fwd_buf) catch |err| {
+                            log.err("handleUpdate error: {}", .{err});
+                        },
                         .OPTIONS => self.onOptions(req, result.from, &resp_buf) catch |err| {
                             log.err("handleOptions error: {}", .{err});
                         },
@@ -257,7 +260,7 @@ pub const Pbx = struct {
                         };
                     },
                     .expired => |id| {
-                        if (id.method == .INVITE) {
+                        if (id.method == .INVITE or id.method == .UPDATE) {
                             expired.append(self.allocator, id) catch |err| {
                                 log.err("expiry queue failed: {}", .{err});
                             };
@@ -287,7 +290,8 @@ pub const Pbx = struct {
         const to = if (pending) |r| r.to else (call_ctx.caller_to orelse "");
         const cseq = if (pending) |r| r.cseq else call_ctx.invite_cseq;
         const sender = if (pending) |r| r.sender else call_ctx.caller_addr;
-        const timeout_resp = proxy.buildTimeoutResponse(resp_buf, call_id, cseq, via, from, to) catch |err| {
+        const method: msg.Method = if (pending) |r| r.method else .INVITE;
+        const timeout_resp = proxy.buildTimeoutResponse(resp_buf, call_id, cseq, method, via, from, to) catch |err| {
             log.err("buildTimeoutResponse failed: {}", .{err});
             return;
         };
@@ -296,7 +300,7 @@ pub const Pbx = struct {
             return;
         };
         if (pending) |r| {
-            log.info("call {s} re-INVITE timed out (408), dialog kept", .{call_id});
+            log.info("call {s} {s} timed out (408), dialog kept", .{ call_id, refreshName(r.method) });
             self.failReinvite(dlg, r);
         } else {
             log.info("call {s} terminated (408 Request Timeout)", .{call_id});
@@ -305,7 +309,7 @@ pub const Pbx = struct {
     }
 
     /// Drops dialogs past their deadline: a BYE never answered, a 2xx never
-    /// ACKed, or a call gone silent.
+    /// ACKed, a session not refreshed, or a call gone silent.
     fn reapAbandoned(self: *Pbx, now_ms: i64) void {
         var it = self.calls.iterator();
         while (it.next()) |entry| {
@@ -323,6 +327,8 @@ pub const Pbx = struct {
                 "BYE unanswered"
             else if (ctx.state == .answered)
                 "no ACK"
+            else if (ctx.session_deadline_ms != null and now_ms >= ctx.session_deadline_ms.?)
+                "session expired"
             else
                 "idle";
 
@@ -332,13 +338,16 @@ pub const Pbx = struct {
         }
     }
 
-    /// Marks a re-INVITE as failed, so its sender's ACK is absorbed.
+    /// Marks a re-INVITE or UPDATE as failed. A re-INVITE sender's ACK is then
+    /// absorbed.
     fn failReinvite(self: *Pbx, dlg: *call.Dialog, r: *call.Reinvite) void {
         r.outcome = .failed;
-        if (r.from_callee) {
-            dlg.call.callee_rejected_cseq = r.cseq;
-        } else {
-            dlg.call.caller_rejected_cseq = r.cseq;
+        if (r.method == .INVITE) {
+            if (r.from_callee) {
+                dlg.call.callee_rejected_cseq = r.cseq;
+            } else {
+                dlg.call.caller_rejected_cseq = r.cseq;
+            }
         }
         dlg.completeInviteTxn(std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds());
     }
@@ -363,7 +372,7 @@ pub const Pbx = struct {
     /// (RFC 3261).
     fn cancelTimedOutLeg(self: *Pbx, dlg: *call.Dialog) void {
         const t = if (dlg.invite_txn) |*t| t else return;
-        if (!t.provisional) return;
+        if (!t.provisional or t.id.method != .INVITE) return;
 
         const invite = parser.parse(t.request_buf) catch |err| {
             log.err("unparseable INVITE leg: {}", .{err});
@@ -501,32 +510,87 @@ pub const Pbx = struct {
             if (dlg_ptr) |dlg| {
                 const state = dlg.call.state;
                 if ((state == .established or state == .answered) and dlg.call.isParty(from)) {
-                    const from_callee = !dlg.call.isCaller(from);
-                    const last = if (from_callee) &dlg.call.callee_cseq else &dlg.call.invite_cseq;
-                    if (req.cseq_num > last.*) {
-                        const busy = state == .answered or
-                            (dlg.call.reinvite != null and dlg.call.reinvite.?.outcome == .pending);
-                        if (busy) {
-                            last.* = req.cseq_num;
-                            if (from_callee) {
-                                dlg.call.callee_rejected_cseq = req.cseq_num;
-                            } else {
-                                dlg.call.caller_rejected_cseq = req.cseq_num;
-                            }
-
-                            try proxy.sendResponse(&self.socket, from, resp_buf, 491, "Request Pending", req);
-                            return;
-                        }
-                        self.forwardReinvite(dlg, req.call_id, req, from, from_callee, fwd_buf) catch |err| {
-                            log.err("forwardReinvite error: {}", .{err});
-                        };
-                        return;
-                    }
+                    if (try self.renegotiate(dlg, req, from, resp_buf, fwd_buf)) return;
                 }
             }
             // Absorbed silently: re-sending 100 feeds retransmit storms.
             log.debug("absorbed duplicate INVITE {s} branch {s}", .{ req.call_id, req.via_branch });
         }
+    }
+
+    /// Forwards a party's re-INVITE or UPDATE, or refuses it with 491 while
+    /// the dialog is not ready for one. False if its CSeq is not new.
+    fn renegotiate(self: *Pbx, dlg: *call.Dialog, req: msg.Request, from: std.Io.net.IpAddress, resp_buf: []u8, fwd_buf: []u8) !bool {
+        const from_callee = !dlg.call.isCaller(from);
+        const last = if (from_callee) &dlg.call.callee_cseq else &dlg.call.invite_cseq;
+        if (req.cseq_num <= last.*) return false;
+
+        const busy = dlg.call.state != .established or
+            (dlg.call.reinvite != null and dlg.call.reinvite.?.outcome == .pending);
+        if (busy) {
+            last.* = req.cseq_num;
+            if (req.method == .INVITE) {
+                if (from_callee) {
+                    dlg.call.callee_rejected_cseq = req.cseq_num;
+                } else {
+                    dlg.call.caller_rejected_cseq = req.cseq_num;
+                }
+            }
+
+            try proxy.sendResponse(&self.socket, from, resp_buf, 491, "Request Pending", req);
+            return true;
+        }
+        self.forwardReinvite(dlg, req.call_id, req, from, from_callee, fwd_buf) catch |err| {
+            log.err("forwardReinvite error: {}", .{err});
+        };
+        return true;
+    }
+
+    /// Handles an UPDATE within a dialog; strangers get 481.
+    fn onUpdate(self: *Pbx, req: msg.Request, from: std.Io.net.IpAddress, resp_buf: []u8, fwd_buf: []u8) !void {
+        const dlg = self.calls.getPtr(req.call_id) orelse
+            return proxy.sendResponse(&self.socket, from, resp_buf, 481, "Call Leg Does Not Exist", req);
+        if (dlg.call.state == .terminated or !dlg.call.isParty(from)) {
+            return proxy.sendResponse(&self.socket, from, resp_buf, 481, "Call Leg Does Not Exist", req);
+        }
+        if ((req.max_forwards orelse 70) == 0) {
+            return proxy.sendResponse(&self.socket, from, resp_buf, 483, "Too Many Hops", req);
+        }
+        if (try self.renegotiate(dlg, req, from, resp_buf, fwd_buf)) return;
+
+        // A retransmission after the answer: the other side replays it.
+        const r = dlg.call.reinvite orelse return;
+        const t = dlg.invite_txn orelse return;
+        if (r.method == .UPDATE and r.cseq == req.cseq_num and r.outcome != .pending and
+            call.addressEqual(from, r.sender) and std.mem.eql(u8, t.id.branch, r.branch))
+        {
+            try self.socket.sendTo(t.request_buf, t.remote_addr);
+        }
+    }
+
+    /// Records when the session expires after a 2xx to a refresh request, or
+    /// that it no longer does.
+    fn refreshSession(self: *Pbx, ctx: *call.Call, resp: msg.Response, timer: ?call.Timer) void {
+        const interval_s: ?u32 = if (resp.session_expires) |v|
+            proxy.sessionInterval(v)
+        else if (timer) |t|
+            (if (t.supported) t.interval_s else null)
+        else
+            null;
+        ctx.session_deadline_ms = if (interval_s) |s|
+            std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds() +
+                @as(i64, @max(s, proxy.min_session_interval_s)) * std.time.ms_per_s
+        else
+            null;
+    }
+
+    /// `data`, or a copy asking the request's sender to refresh when it
+    /// supports timers and the answering side does not. Lives in `scratch`.
+    fn withSessionTimer(self: *Pbx, data: []u8, resp: msg.Response, timer: ?call.Timer) []u8 {
+        const t = timer orelse return data;
+        if (resp.session_expires != null or !t.supported) return data;
+        const buf = self.scratch.allocator().alloc(u8, data.len + 80) catch return data;
+        return proxy.addSessionTimer(data, t.interval_s, buf) catch data;
     }
 
     /// The advertised IPv4 address as written into SDP.
@@ -539,6 +603,8 @@ pub const Pbx = struct {
     fn forwardNewInvite(self: *Pbx, req: msg.Request, from: std.Io.net.IpAddress, contact: registrar.Contact, arena: std.mem.Allocator, resp_buf: []u8, fwd_buf: []u8) !void {
         // SDP points at the PBX so media flows through the relay.
         var invite_req = req;
+        var timer_buf: [128]u8 = undefined;
+        const interval_s = proxy.requestSessionTimer(&invite_req, &timer_buf);
         if (req.content_type) |ct| {
             if (std.mem.eql(u8, ct, "application/sdp") and req.body.len > 0) {
                 if (sdp.parseSdp(req.body)) |media| {
@@ -580,10 +646,11 @@ pub const Pbx = struct {
         ctx.caller_from = dialog_alloc.dupe(u8, req.from) catch null;
         ctx.caller_to = dialog_alloc.dupe(u8, req.to) catch null;
         ctx.invite_cseq = req.cseq_num;
+        ctx.invite_timer = if (interval_s) |s| .{ .interval_s = s, .supported = req.timer_supported } else null;
     }
 
-    /// Forwards a re-INVITE to the other side under a fresh branch, keeping the
-    /// relay ports. `invite_branch` keeps the original leg.
+    /// Forwards a re-INVITE or UPDATE to the other side under a fresh branch,
+    /// keeping the relay ports. `invite_branch` keeps the original leg.
     fn forwardReinvite(self: *Pbx, dlg: *call.Dialog, call_id: []const u8, req: msg.Request, from: std.Io.net.IpAddress, from_callee: bool, fwd_buf: []u8) !void {
         const call_ctx = &dlg.call;
         const arena = self.scratch.allocator();
@@ -593,6 +660,8 @@ pub const Pbx = struct {
         };
 
         var invite_req = req;
+        var timer_buf: [128]u8 = undefined;
+        const interval_s = proxy.requestSessionTimer(&invite_req, &timer_buf);
         var offer: ?call.Offer = null;
         if (req.content_type) |ct| {
             if (std.mem.eql(u8, ct, "application/sdp") and req.body.len > 0) {
@@ -625,6 +694,8 @@ pub const Pbx = struct {
         const forwarded = try proxy.buildForwardedRequest(invite_req, self.pbx_addr, branch, fwd_buf);
         const dialog_alloc = dlg.arena.allocator();
         const pending: call.Reinvite = .{
+            .method = req.method,
+            .timer = if (interval_s) |s| .{ .interval_s = s, .supported = req.timer_supported } else null,
             .from_callee = from_callee,
             .cseq = req.cseq_num,
             .branch = try dialog_alloc.dupe(u8, branch),
@@ -638,10 +709,11 @@ pub const Pbx = struct {
         try self.socket.sendTo(forwarded, peer);
         const now_ms = std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds();
         dlg.completeInviteTxn(now_ms);
-        if (txn.makeTransaction(dialog_alloc, now_ms, branch, .INVITE, .invite, forwarded, peer)) |t| {
+        const txn_type: txn.TransactionType = if (req.method == .INVITE) .invite else .non_invite;
+        if (txn.makeTransaction(dialog_alloc, now_ms, branch, req.method, txn_type, forwarded, peer)) |t| {
             dlg.invite_txn = t;
         } else |err| {
-            log.warn("untracked re-INVITE leg under pressure: {}", .{err});
+            log.warn("untracked {s} leg under pressure: {}", .{ refreshName(req.method), err });
         }
 
         call_ctx.reinvite = pending;
@@ -651,10 +723,14 @@ pub const Pbx = struct {
         } else {
             call_ctx.invite_cseq = req.cseq_num;
         }
-        log.info("call {s} re-INVITE forwarded (CSeq {d})", .{ call_id, req.cseq_num });
+        log.info("call {s} {s} forwarded (CSeq {d})", .{ call_id, refreshName(req.method), req.cseq_num });
     }
 
-    /// Relays an answer to the pending re-INVITE back to its sender. The relay
+    fn refreshName(method: msg.Method) []const u8 {
+        return if (method == .UPDATE) "UPDATE" else "re-INVITE";
+    }
+
+    /// Relays an answer to the pending re-INVITE or UPDATE back to its sender. The relay
     /// takes both media endpoints only once the offer is accepted.
     fn onReinviteResponse(
         self: *Pbx,
@@ -667,29 +743,32 @@ pub const Pbx = struct {
     ) !void {
         switch (msg.ResponseClass.of(resp.status_code)) {
             .provisional => {
-                dlg.provisionalInviteTxn(std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds());
+                if (r.method == .INVITE) dlg.provisionalInviteTxn(std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds());
                 if (resp.status_code != 100) try proxy.relayResponse(&self.socket, data, r.sender, fwd_buf);
             },
             .success => {
                 if (r.outcome == .pending) {
-                    log.info("call {s} re-INVITE answered ({d} {s})", .{ resp.call_id, resp.status_code, resp.reason_phrase });
+                    log.info("call {s} {s} answered ({d} {s})", .{ resp.call_id, refreshName(r.method), resp.status_code, resp.reason_phrase });
                     r.outcome = .accepted;
+                    self.refreshSession(&dlg.call, resp, r.timer);
                     dlg.call.last_activity_ms = std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds();
                     if (r.offer) |offer| self.setMedia(resp.call_id, r.from_callee, r.sender, offer);
                     dlg.completeInviteTxn(std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds());
                 }
+
+                const answer = self.withSessionTimer(data, resp, r.timer);
                 if (self.rtp_sessions.getSession(resp.call_id)) |session| {
                     if (resp.body.len > 0) {
                         const media = try sdp.parseSdp(resp.body);
                         self.setMedia(resp.call_id, !r.from_callee, from, .{ .port = media.port, .payload_type = media.payload_type });
                         const relay_port = if (r.from_callee) session.relay_callee_port else session.relay_caller_port;
-                        return proxy.relayAnswer(&self.socket, data, resp.body, self.advertisedIp(), relay_port, r.sender, self.allocator, fwd_buf);
+                        return proxy.relayAnswer(&self.socket, answer, resp.body, self.advertisedIp(), relay_port, r.sender, self.allocator, fwd_buf);
                     }
                 }
-                try proxy.relayResponse(&self.socket, data, r.sender, fwd_buf);
+                try proxy.relayResponse(&self.socket, answer, r.sender, fwd_buf);
             },
             .redirect, .client_error, .server_error, .global_error => {
-                log.info("call {s} re-INVITE rejected ({d} {s}), dialog kept", .{ resp.call_id, resp.status_code, resp.reason_phrase });
+                log.info("call {s} {s} rejected ({d} {s}), dialog kept", .{ resp.call_id, refreshName(r.method), resp.status_code, resp.reason_phrase });
                 self.failReinvite(dlg, r);
                 try proxy.relayResponse(&self.socket, data, r.sender, fwd_buf);
             },
@@ -902,7 +981,9 @@ pub const Pbx = struct {
         call_ctx.caller_via = null;
         call_ctx.caller_from = null;
         call_ctx.caller_to = null;
-        proxy.handleResponse(resp, dest_addr, from, &self.socket, data, &self.rtp_sessions, self.advertisedIp(), self.allocator, fwd_buf) catch |err| {
+        self.refreshSession(call_ctx, resp, call_ctx.invite_timer);
+        const answer = self.withSessionTimer(data, resp, call_ctx.invite_timer);
+        proxy.handleResponse(resp, dest_addr, from, &self.socket, answer, &self.rtp_sessions, self.advertisedIp(), self.allocator, fwd_buf) catch |err| {
             if (raced) {
                 log.err("handleResponse 2xx race: {}", .{err});
             } else {
@@ -962,16 +1043,18 @@ pub const Pbx = struct {
         if (found) |dlg| {
             const call_ctx = &dlg.call;
             const dest_addr = call_ctx.caller_addr;
-            if (resp.cseq_method == .INVITE) {
+            if (resp.cseq_method == .INVITE or resp.cseq_method == .UPDATE) {
                 if (call_ctx.reinvite) |*r| {
                     if (std.mem.eql(u8, r.branch, resp.via_branch)) {
                         self.onReinviteResponse(dlg, r, resp, data, from, fwd_buf) catch |err| {
-                            log.err("re-INVITE response error: {}", .{err});
+                            log.err("{s} response error: {}", .{ refreshName(r.method), err });
                         };
                         return;
                     }
                 }
             }
+            // A stale UPDATE answer must not end or change the call.
+            if (resp.cseq_method == .UPDATE) return;
             switch (msg.ResponseClass.of(resp.status_code)) {
                 .provisional => {
                     if (resp.cseq_method == .INVITE and resp.cseq_num == call_ctx.invite_cseq) {
@@ -997,7 +1080,8 @@ pub const Pbx = struct {
                             self.answerInvite(dlg, resp, data, from, dest_addr, fwd_buf, true);
                         } else if (call_ctx.state == .answered or call_ctx.state == .established) {
                             // Retransmitted 2xx: the caller may have lost the first.
-                            proxy.handleResponse(resp, dest_addr, from, &self.socket, data, &self.rtp_sessions, self.advertisedIp(), self.allocator, fwd_buf) catch |err| {
+                            const answer = self.withSessionTimer(data, resp, call_ctx.invite_timer);
+                            proxy.handleResponse(resp, dest_addr, from, &self.socket, answer, &self.rtp_sessions, self.advertisedIp(), self.allocator, fwd_buf) catch |err| {
                                 log.err("handleResponse 2xx retransmit: {}", .{err});
                             };
                         }
@@ -2362,18 +2446,18 @@ test "e2e unsupported method gets 501 and the INVITE carries Record-Route" {
     var fwd_buf: [4096]u8 = undefined;
     var recv_buf: [4096]u8 = undefined;
 
-    const update = "UPDATE sip:bob@127.0.0.1 SIP/2.0\r\n" ++
+    const info = "INFO sip:bob@127.0.0.1 SIP/2.0\r\n" ++
         "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKupd\r\n" ++
         "From: <sip:alice@127.0.0.1>;tag=a\r\n" ++
         "To: <sip:bob@127.0.0.1>;tag=b\r\n" ++
         "Call-ID: upd-1\r\n" ++
-        "CSeq: 3 UPDATE\r\n" ++
+        "CSeq: 3 INFO\r\n" ++
         "Content-Length: 0\r\n\r\n";
-    try std.testing.expectError(error.UnknownMethod, parser.parse(update));
-    server.onUnparsed(error.UnknownMethod, update, peer_addr, &resp_buf);
+    try std.testing.expectError(error.UnknownMethod, parser.parse(info));
+    server.onUnparsed(error.UnknownMethod, info, peer_addr, &resp_buf);
     const got = (try peer.recvFromTimeout(&recv_buf, transport.timeoutMs(2000))).data;
     try std.testing.expect(std.mem.startsWith(u8, got, "SIP/2.0 501 "));
-    try std.testing.expect(std.mem.find(u8, got, "CSeq: 3 UPDATE\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, got, "CSeq: 3 INFO\r\n") != null);
     try std.testing.expect(std.mem.find(u8, got, "branch=z9hG4bKupd\r\n") != null);
 
     try registerUser(&server, "bob", peer_addr, &resp_buf);
@@ -2934,6 +3018,103 @@ test "e2e established call is dropped when idle, kept while audio arrives" {
     p.server.handleTimeout();
     try std.testing.expect(!p.server.calls.contains("c-idle"));
     try std.testing.expect(p.server.rtp_sessions.getSession("c-idle") == null);
+}
+
+test "e2e session timer headers are forwarded, added and expire the call" {
+    var p: Peers = undefined;
+    try p.init("c-se-setup");
+    defer p.deinit();
+
+    const invite = try parseRequest("INVITE sip:bob SIP/2.0\r\n" ++
+        "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKse\r\n" ++
+        "From: <sip:alice@127.0.0.1>;tag=a\r\n" ++
+        "To: <sip:bob@127.0.0.1>\r\n" ++
+        "Call-ID: c-se\r\n" ++
+        "CSeq: 1 INVITE\r\n" ++
+        "k: 100rel, timer\r\n" ++
+        "x: 3600;refresher=uac\r\n" ++
+        "Min-SE: 120\r\n" ++
+        "Content-Length: 0\r\n\r\n");
+    const contact = p.server.reg.lookup("sip:bob").?;
+    try p.server.forwardNewInvite(invite, p.alice_addr, contact, p.server.scratch.allocator(), &p.resp_buf, &p.fwd_buf);
+    _ = try p.atAlice(); // 100
+    const forwarded = try p.atBob();
+    try std.testing.expect(std.mem.find(u8, forwarded, "\r\nSupported: timer\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, forwarded, "100rel") == null);
+    try std.testing.expect(std.mem.find(u8, forwarded, "\r\nSession-Expires: 1800;refresher=uac\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, forwarded, "\r\nMin-SE: 120\r\n") != null);
+
+    // The callee ignores timers, so the PBX asks the caller to refresh.
+    for (0..2) |_| {
+        try p.reply("200 OK", "c-se", 1, test_answer_sdp);
+        const ok = try p.atAlice();
+        try std.testing.expect(std.mem.find(u8, ok, "\r\nSession-Expires: 1800;refresher=uac\r\nRequire: timer\r\n") != null);
+    }
+
+    const dlg = p.server.calls.getPtr("c-se").?;
+    dlg.call.state = .established;
+    dlg.call.session_deadline_ms = 0;
+    p.server.handleTimeout();
+    try std.testing.expect(!p.server.calls.contains("c-se"));
+}
+
+test "e2e UPDATE is forwarded between the parties and refreshes the session" {
+    var p: Peers = undefined;
+    try p.init("c-upd");
+    defer p.deinit();
+
+    try p.reply("200 OK", "c-upd", 1, test_answer_sdp);
+    _ = try p.atAlice();
+    const dlg = p.server.calls.getPtr("c-upd").?;
+    // Neither side asked to refresh.
+    try std.testing.expect(dlg.call.session_deadline_ms == null);
+
+    const update = try parseRequest("UPDATE sip:bob@127.0.0.1:5060 SIP/2.0\r\n" ++
+        "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKpeer2\r\n" ++
+        "From: <sip:alice@127.0.0.1:5060>;tag=aliceTag\r\n" ++
+        "To: <sip:bob@127.0.0.1:5060>;tag=bobTag\r\n" ++
+        "Call-ID: c-upd\r\n" ++
+        "CSeq: 2 UPDATE\r\n" ++
+        "Supported: timer\r\n" ++
+        "Session-Expires: 90\r\n" ++
+        "Content-Length: 0\r\n\r\n");
+    try p.server.onUpdate(update, p.alice_addr, &p.resp_buf, &p.fwd_buf);
+    try std.testing.expect(std.mem.startsWith(u8, try p.atAlice(), "SIP/2.0 491 "));
+
+    dlg.call.state = .established;
+    dlg.call.invite_cseq = 1;
+    var stranger = try transport.UdpSocket.init(std.testing.io, 0);
+    defer stranger.deinit();
+    const stranger_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(stranger.socket.address.ip4.port) };
+    try p.server.onUpdate(update, stranger_addr, &p.resp_buf, &p.fwd_buf);
+    var stranger_buf: [512]u8 = undefined;
+    const refused = (try stranger.recvFromTimeout(&stranger_buf, transport.timeoutMs(2000))).data;
+    try std.testing.expect(std.mem.startsWith(u8, refused, "SIP/2.0 481 "));
+    try Peers.expectSilence(&p.bob);
+
+    try p.server.onUpdate(update, p.alice_addr, &p.resp_buf, &p.fwd_buf);
+    const forwarded = try p.atBob();
+    try std.testing.expect(std.mem.startsWith(u8, forwarded, "UPDATE "));
+    try std.testing.expect(std.mem.find(u8, forwarded, "\r\nSession-Expires: 90\r\n") != null);
+
+    var raw_buf: [1024]u8 = undefined;
+    const ok = try std.fmt.bufPrint(&raw_buf, "SIP/2.0 200 OK\r\n" ++
+        "Via: SIP/2.0/UDP 127.0.0.1:5060;branch={s}\r\n" ++
+        "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKpeer2\r\n" ++
+        "From: <sip:alice@127.0.0.1:5060>;tag=aliceTag\r\n" ++
+        "To: <sip:bob@127.0.0.1:5060>;tag=bobTag\r\n" ++
+        "Call-ID: c-upd\r\n" ++
+        "CSeq: 2 UPDATE\r\n" ++
+        "Content-Length: 0\r\n\r\n", .{dlg.call.reinvite.?.branch});
+    try deliverResponse(&p.server, ok, p.bob_addr, &p.fwd_buf);
+    const relayed = try p.atAlice();
+    try std.testing.expect(std.mem.find(u8, relayed, "\r\nSession-Expires: 90;refresher=uac\r\n") != null);
+    try std.testing.expect(dlg.call.session_deadline_ms != null);
+    try std.testing.expect(p.server.calls.contains("c-upd"));
+
+    // A retransmission reaches the callee again, which replays its answer.
+    try p.server.onUpdate(update, p.alice_addr, &p.resp_buf, &p.fwd_buf);
+    try std.testing.expect(std.mem.startsWith(u8, try p.atBob(), "UPDATE "));
 }
 
 test "e2e forwarded CANCEL is resent until the callee answers it" {

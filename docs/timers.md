@@ -23,9 +23,20 @@ Constants and logic are in `src/sip/transaction.zig`.
   sent a provisional it also gets a CANCEL; without one, CANCEL is not allowed.
   The initial INVITE's dialog is removed; a re-INVITE's dialog stays.
 - **A 2xx** ends the INVITE client transaction immediately.
-- **Only INVITE has client transactions.** The server cache holds final
+- **Re-INVITE and UPDATE share a dialog's client transaction**, one at a time;
+  a second gets 491. Either gets 408 if unanswered.
+- **Otherwise only INVITE and CANCEL have client transactions.** The server cache holds final
   responses (404 and relayed INVITE failures) so that a retransmitted request
   gets the same answer. These entries are never retransmitted on a timer.
+
+## Session timers (RFC 4028)
+
+The PBX asks for a session interval of 1800s, keeping a shorter request and
+never going below `Min-SE`. If the sender of a request supports timers and the
+answering phone does not, the PBX adds `Session-Expires` to the 2xx so that the
+sender refreshes. Each successful re-INVITE or UPDATE restarts the interval.
+When it lapses the PBX drops the call (`session expired`) without sending BYE.
+If neither phone supports timers, only the 30 minute idle limit applies.
 
 ## Table limits
 

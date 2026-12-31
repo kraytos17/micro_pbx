@@ -43,7 +43,7 @@ def pjsua(logs_dir, name, user, password, port, rtp_port, *extra,
           host="127.0.0.1", pbx_port=5060):
     """Start a registered pjsua on `host`; always quit and reaped.
 
-    One codec only, so pjsua sends no follow-up UPDATE to lock it.
+    One codec and no session timers, so a call carries no unasked-for UPDATE.
     """
     log_path = logs_dir / f"{name}.log"
     # pjsua buffers --log-file until exit; line-buffered stdout is live.

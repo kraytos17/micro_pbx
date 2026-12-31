@@ -144,6 +144,15 @@ fn parseRequestHeaders(out: *msg.Request, lines: *std.mem.SplitIterator(u8, .seq
             out.max_forwards = std.fmt.parseInt(u32, value, 10) catch null;
         } else if (std.mem.eql(u8, key_lower, "authorization")) {
             out.authorization = value;
+        } else if (std.mem.eql(u8, key_lower, "session-expires") or std.mem.eql(u8, key_lower, "x")) {
+            out.session_expires = value;
+        } else if (std.mem.eql(u8, key_lower, "min-se")) {
+            const end = std.mem.findScalar(u8, value, ';') orelse value.len;
+            out.min_se = std.fmt.parseInt(u32, std.mem.trim(u8, value[0..end], " "), 10) catch null;
+        } else if (std.mem.eql(u8, key_lower, "supported") or std.mem.eql(u8, key_lower, "k")) {
+            out.timer_supported = out.timer_supported or listsTimer(value);
+        } else if (std.mem.eql(u8, key_lower, "require")) {
+            out.timer_required = out.timer_required or listsTimer(value);
         }
     }
 }
@@ -181,8 +190,19 @@ fn parseResponseHeaders(out: *msg.Response, lines: *std.mem.SplitIterator(u8, .s
             try parseCSeq(out, value);
         } else if (std.mem.eql(u8, key_lower, "contact") or std.mem.eql(u8, key_lower, "m")) {
             out.contact = value;
+        } else if (std.mem.eql(u8, key_lower, "session-expires") or std.mem.eql(u8, key_lower, "x")) {
+            out.session_expires = value;
         }
     }
+}
+
+/// Reports whether a comma-separated option list names `timer`.
+fn listsTimer(value: []const u8) bool {
+    var it = std.mem.splitScalar(u8, value, ',');
+    while (it.next()) |tag| {
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, tag, " \t"), "timer")) return true;
+    }
+    return false;
 }
 
 /// Returns the value of the `;name=value` parameter with exactly that name, or null.

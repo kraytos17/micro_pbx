@@ -19,9 +19,11 @@ Limitations and open work. Last reviewed 2026-12-31.
 - ICE candidates pass through unchanged, so clients using ICE may bypass the
   relay.
 - A call silent for 30 minutes (no audio, no SIP) is forgotten, without telling
-  the phones. A very long hold that sends nothing loses its audio.
-- No session timers. SDP in an ACK (offerless re-INVITE) is not rewritten.
-- The PBX retransmits only INVITE and CANCEL; other requests rely on the
+  the phones. Unless the phones use session timers, a very long hold that sends
+  nothing loses its audio.
+- An expired session is forgotten too: the PBX never sends BYE.
+- SDP in an ACK (offerless re-INVITE) is not rewritten.
+- The PBX retransmits only INVITE, UPDATE and CANCEL; other requests rely on the
   sender's retransmissions.
 - MESSAGE's `200 OK` means accepted, not delivered.
 - Relay ports start at 10000, advance by 4 and wrap at 60000. A call is refused
@@ -43,7 +45,6 @@ and add what breaks to the bugs above.
 ## Later
 
 - Graceful shutdown on SIGTERM.
-- `Session-Expires`.
 - Use the `Contact` URI as the registered address.
 - 407 proxy authentication, if a client needs it.
 - A Zig test user agent (`zig build interop`) once SIPp's limitations cost more

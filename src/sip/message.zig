@@ -13,6 +13,7 @@ pub const Method = enum {
     CANCEL,
     OPTIONS,
     MESSAGE,
+    UPDATE,
 
     /// Parses a case-sensitive method name; error.UnknownMethod otherwise.
     pub fn fromSlice(s: []const u8) !Method {
@@ -23,6 +24,7 @@ pub const Method = enum {
         if (std.mem.eql(u8, s, "CANCEL")) return .CANCEL;
         if (std.mem.eql(u8, s, "OPTIONS")) return .OPTIONS;
         if (std.mem.eql(u8, s, "MESSAGE")) return .MESSAGE;
+        if (std.mem.eql(u8, s, "UPDATE")) return .UPDATE;
         return error.UnknownMethod;
     }
 
@@ -83,6 +85,14 @@ pub const Request = struct {
     max_forwards: ?u32,
     /// Raw Authorization header value.
     authorization: ?[]const u8,
+    /// Full Session-Expires header value (RFC 4028).
+    session_expires: ?[]const u8 = null,
+    /// Min-SE in seconds; null if absent or unparsable.
+    min_se: ?u32 = null,
+    /// `Supported` lists `timer`.
+    timer_supported: bool = false,
+    /// `Require` lists `timer`.
+    timer_required: bool = false,
     /// Everything after the header section, possibly empty.
     body: []const u8,
 };
@@ -110,6 +120,8 @@ pub const Response = struct {
     cseq_method: Method,
     /// Full Contact header value.
     contact: ?[]const u8,
+    /// Full Session-Expires header value (RFC 4028).
+    session_expires: ?[]const u8 = null,
     /// Everything after the header section, possibly empty.
     body: []const u8,
 };

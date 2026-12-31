@@ -3,6 +3,7 @@
 const std = @import("std");
 const testing = std.testing;
 
+const msg = @import("sip/message.zig");
 const txn = @import("sip/transaction.zig");
 
 const log = std.log.scoped(.call);
@@ -30,9 +31,18 @@ pub const idle_timeout_ms: i64 = 30 * 60 * 1000;
 /// The media endpoint an SDP offered.
 pub const Offer = struct { port: u16, payload_type: u7 };
 
-/// The latest re-INVITE on a dialog, from either side. Slices are owned by the
-/// dialog arena.
+/// What a forwarded session refresh request asked for (RFC 4028).
+pub const Timer = struct {
+    interval_s: u32,
+    /// The sender lists `timer` in `Supported`.
+    supported: bool,
+};
+
+/// The latest re-INVITE or UPDATE on a dialog, from either side. Slices are
+/// owned by the dialog arena.
 pub const Reinvite = struct {
+    method: msg.Method = .INVITE,
+    timer: ?Timer = null,
     from_callee: bool,
     cseq: u32,
     /// The PBX's Via branch on the forwarded request.
@@ -77,6 +87,10 @@ pub const Call = struct {
     /// Highest INVITE CSeq from the callee, or 0.
     callee_cseq: u32 = 0,
     reinvite: ?Reinvite = null,
+    /// What the initial INVITE asked for.
+    invite_timer: ?Timer = null,
+    /// When the session expires unless refreshed (ms); null without a timer.
+    session_deadline_ms: ?i64 = null,
     /// CSeq of each side's last failed re-INVITE, or 0. The PBX ACKs failures
     /// itself, so that side's ACK for it is not forwarded.
     caller_rejected_cseq: u32 = 0,
@@ -94,7 +108,10 @@ pub const Call = struct {
         if (self.bye_deadline_ms) |at| return at;
         return switch (self.state) {
             .answered => self.last_activity_ms + ack_timeout_ms,
-            .established => self.last_activity_ms + idle_timeout_ms,
+            .established => @min(
+                self.last_activity_ms + idle_timeout_ms,
+                self.session_deadline_ms orelse std.math.maxInt(i64),
+            ),
             else => null,
         };
     }

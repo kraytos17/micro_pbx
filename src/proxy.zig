@@ -361,11 +361,49 @@ pub fn buildResponse(
     return w.buffered();
 }
 
-/// Renders a 408 for a timed-out INVITE. The result is a slice of `buf`.
+/// The session interval the PBX asks for, in seconds.
+pub const session_interval_s: u32 = 1800;
+/// The shortest interval RFC 4028 allows, in seconds.
+pub const min_session_interval_s: u32 = 90;
+
+/// The delta-seconds of a Session-Expires value, or null if unparsable.
+pub fn sessionInterval(value: []const u8) ?u32 {
+    const end = std.mem.findScalar(u8, value, ';') orelse value.len;
+    return std.fmt.parseInt(u32, std.mem.trim(u8, value[0..end], " "), 10) catch null;
+}
+
+/// Applies the proxy rules of RFC 4028 section 8.1 to a request: inserts
+/// Session-Expires, or lowers it, never below Min-SE. Parameters are kept and a
+/// new value is written to `buf`. Returns the interval to remember, or null if
+/// the header is unparsable and was left alone.
+pub fn requestSessionTimer(req: *msg.Request, buf: []u8) ?u32 {
+    const floor = req.min_se orelse min_session_interval_s;
+    const value = req.session_expires orelse "";
+    const asked = if (req.session_expires == null) null else sessionInterval(value) orelse return null;
+    const ceiling = @max(session_interval_s, floor);
+    const chosen = if (asked) |a| (if (a < floor) floor else @min(a, ceiling)) else ceiling;
+    if (asked != chosen) {
+        const params = value[std.mem.findScalar(u8, value, ';') orelse value.len ..];
+        req.session_expires = std.fmt.bufPrint(buf, "{d}{s}", .{ chosen, params }) catch return null;
+    }
+    return @max(chosen, min_session_interval_s);
+}
+
+/// Copies `raw` into `buf`, adding the headers that make the request's sender
+/// the refresher (RFC 4028 section 8.2). `buf` needs 80 bytes beyond `raw`.
+pub fn addSessionTimer(raw: []const u8, interval_s: u32, buf: []u8) ![]u8 {
+    const head_end = (std.mem.find(u8, raw, "\r\n\r\n") orelse return error.MalformedResponse) + 2;
+    var w = std.Io.Writer.fixed(buf);
+    try emit(&w, "{s}Session-Expires: {d};refresher=uac\r\nRequire: timer\r\n{s}", .{ raw[0..head_end], interval_s, raw[head_end..] });
+    return w.buffered();
+}
+
+/// Renders a 408 for a timed-out INVITE or UPDATE. The result is a slice of `buf`.
 pub fn buildTimeoutResponse(
     buf: []u8,
     call_id: []const u8,
     cseq_num: u32,
+    method: msg.Method,
     via: []const u8,
     from: []const u8,
     to: []const u8,
@@ -376,7 +414,7 @@ pub fn buildTimeoutResponse(
     try emit(&w, "From: {s}\r\n", .{from});
     try emit(&w, "To: {s}\r\n", .{to});
     try emit(&w, "Call-ID: {s}\r\n", .{call_id});
-    try emit(&w, "CSeq: {d} INVITE\r\n", .{cseq_num});
+    try emit(&w, "CSeq: {d} {s}\r\n", .{ cseq_num, method.toSlice() });
     try emit(&w, "Content-Length: 0\r\n\r\n", .{});
     return w.buffered();
 }
@@ -462,6 +500,13 @@ pub fn buildForwardedRequest(
     }
     if (req.content_type) |ct| {
         try emit(&w, "Content-Type: {s}\r\n", .{ct});
+    }
+    // Only the `timer` option: other extensions are not relayed.
+    if (req.method == .INVITE or req.method == .UPDATE) {
+        if (req.timer_supported) try emit(&w, "Supported: timer\r\n", .{});
+        if (req.timer_required) try emit(&w, "Require: timer\r\n", .{});
+        if (req.session_expires) |v| try emit(&w, "Session-Expires: {s}\r\n", .{v});
+        if (req.min_se) |v| try emit(&w, "Min-SE: {d}\r\n", .{v});
     }
 
     try emit(&w, "Content-Length: {d}\r\n", .{req.body.len});
@@ -578,6 +623,7 @@ test "buildTimeoutResponse renders 408" {
         &buf,
         "call-1",
         1,
+        .INVITE,
         "SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKabc",
         "<sip:alice@127.0.0.1:5060>;tag=aliceTag",
         "<sip:bob@127.0.0.1:5060>",
