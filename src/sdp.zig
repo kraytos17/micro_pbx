@@ -1,17 +1,21 @@
 //! Minimal SDP parsing and rewriting for media negotiation.
+//! Handles only IPv4 connection lines and audio media lines.
 
 const std = @import("std");
 
 const log = std.log.scoped(.sdp);
 
-/// Minimal SDP media description extracted from a body.
+/// Audio endpoint described by an SDP body.
 pub const MediaInfo = struct {
+    /// Connection address; borrows the parsed body.
     ip_addr: []const u8,
     port: u16,
+    /// First payload format on the audio line.
     payload_type: u7,
 };
 
-/// Parses an SDP body, extracting IP, port, and payload type.
+/// Extracts the audio endpoint from `body`. Returns error.MalformedSdp if the
+/// address or port is missing or the audio line is invalid.
 pub fn parseSdp(body: []const u8) !MediaInfo {
     var ip_addr: []const u8 = "";
     var port: u16 = 0;
@@ -26,7 +30,6 @@ pub fn parseSdp(body: []const u8) !MediaInfo {
             var tokens = std.mem.splitScalar(u8, line[8..], ' ');
             const port_str = tokens.next() orelse return error.MalformedSdp;
             port = std.fmt.parseInt(u16, port_str, 10) catch return error.MalformedSdp;
-
             _ = tokens.next() orelse return error.MalformedSdp;
             const pt_str = tokens.next() orelse return error.MalformedSdp;
             const pt = std.fmt.parseInt(u8, pt_str, 10) catch return error.MalformedSdp;
@@ -39,7 +42,8 @@ pub fn parseSdp(body: []const u8) !MediaInfo {
     return .{ .ip_addr = ip_addr, .port = port, .payload_type = payload_type };
 }
 
-/// Rewrites the connection IP and media port in an SDP body.
+/// Returns a copy of `body` with the connection IP and audio port replaced,
+/// CRLF line endings and no empty lines. Caller owns the result.
 pub fn rewriteSdp(
     body: []const u8,
     new_ip: []const u8,
@@ -52,8 +56,7 @@ pub fn rewriteSdp(
     var lines = std.mem.splitScalar(u8, body, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, "\r");
-        // SDP has no empty lines; skipping avoids a spurious trailing CRLF
-        // from the input's final newline (which would also skew lengths).
+        // Skips the empty piece after the final newline.
         if (line.len == 0) continue;
         if (line.len > 9 and std.mem.eql(u8, line[0..9], "c=IN IP4 ")) {
             try result.appendSlice(allocator, "c=IN IP4 ");
@@ -63,10 +66,10 @@ pub fn rewriteSdp(
             try result.appendSlice(allocator, "m=audio ");
             const port_str = try allocator.print("{d}", .{new_port});
             defer allocator.free(port_str);
+
             try result.appendSlice(allocator, port_str);
             try result.appendSlice(allocator, " RTP/AVP ");
-            // Payload formats follow the third space ("m=audio <port> RTP/AVP <fmts...>").
-            // A hardcoded offset breaks for ports of different lengths.
+            // Formats follow the third space; the port's width varies.
             var spaces: usize = 0;
             var rest: []const u8 = "";
             for (line, 0..) |c, i| {

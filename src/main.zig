@@ -12,8 +12,7 @@ pub const std_options: std.Options = .{
     .logFn = pbxLog,
 };
 
-/// Timestamped log formatter. Emits to stderr with color, prefixing each line
-/// with a wall-clock `HH:MM:SS.mmm` timestamp.
+/// Writes a colored log line to stderr, prefixed with a UTC `HH:MM:SS.mmm` time.
 fn pbxLog(
     comptime level: std.log.Level,
     comptime scope: @EnumLiteral(),
@@ -26,11 +25,9 @@ fn pbxLog(
     const ms: u64 = @intCast(@mod(ts.toMilliseconds(), 1000));
     const epoch_seconds = std.time.epoch.EpochSeconds{ .secs = @intCast(@max(secs, 0)) };
     const day_seconds = epoch_seconds.getDaySeconds();
-
     var buffer: [64]u8 = undefined;
     const stderr = std.debug.lockStderr(&buffer).terminal();
     defer std.debug.unlockStderr();
-
     stderr.setColor(switch (level) {
         .err => .red,
         .warn => .yellow,
@@ -57,6 +54,8 @@ fn pbxLog(
     stderr.writer.print(format ++ "\n", args) catch return;
 }
 
+/// Starts the PBX on port 5060 and runs until error. The first argument names
+/// the users file (default `users.conf`).
 pub fn main(init: std.process.Init) !void {
     var gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     defer _ = gpa.deinit();
@@ -64,12 +63,8 @@ pub fn main(init: std.process.Init) !void {
     var server = try pbx.Pbx.init(gpa.allocator(), init.io, 5060);
     defer server.deinit();
 
-    // Credentials: explicit argv path, else ./users.conf, else the seeds
-    // from Pbx.init. A missing file is warn-and-continue;
-    // malformed lines are warn-skipped inside the loader.
     var arg_it = std.process.Args.Iterator.init(init.minimal.args);
     _ = arg_it.skip();
-
     const users_path = arg_it.next() orelse "users.conf";
     if (server.auth.loadUsersFile(users_path)) |loaded| {
         log.info("loaded {d} users from {s}", .{ loaded, users_path });

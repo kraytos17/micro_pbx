@@ -1,69 +1,85 @@
-# Testing Discipline
+# Testing
 
-Rules earned from three debugging sessions. Violating any of them has
-produced at least one real flake or false-pass.
+## Running
 
-## The serial-execution rule
-**Never run `zig test` and pytest concurrently, and never run two pytest
-instances concurrently.** Both suites emit real UDP on loopback, and sipp
-aborts on any unexpected datagram. The recorded incident: a parallel
-`zig test` sent a 401 for `alicereg@127.0.0.1` (format-built as
-`{name}reg@…` in `registerHandshake`, `src/pbx.zig:860`; invisible to
-literal grep) from `test_alice_addr` (then `127.0.0.1:5070`) into the S4
-UAS socket. Fix was port separation (unit peers moved to 5090/5092), but
-separation only covers *known* collisions. Serial execution covers unknown
-ones. CI must run the suites sequentially.
+```sh
+zig build test          # unit and in-process end-to-end tests
+./interop.sh            # live tests against SIPp and Python peers
+./interop.sh --slow     # also the 32s Timer B scenario
+./interop.sh -k s4      # select by name
+```
 
-## Loopback port map
-Fixed: the PBX routes by source address, so these are load-bearing:
+`interop.sh` passes extra arguments to pytest; `cd interop && uv run pytest
+[--run-slow]` works too. Logs are written to `interop/logs/<timestamp>/`, with
+`interop/logs/latest` pointing at the newest run.
 
-| Port | Owner | Notes |
-|---|---|---|
-| 5060 | PBX | `Pbx.init(allocator, io, 5060)`, `src/main.zig:64` |
-| 5061 | sipp caller (UAC) | `UAC_PORT`, `interop/conftest.py` |
-| 5063 | silent contact | nothing listens; must differ from 5061, or INVITEs route back to the caller |
-| 5070 | sipp callee (UAS) / registered-contact port | `UAS_PORT` |
-| 5090 / 5092 | unit-test peers | `test_alice_addr` / `test_bob_addr`, `src/pbx.zig:845-847` |
-| 20000 | Python caller RTP (bound by `MediaSocket`, matches offered SDP) | media must originate here (exact-endpoint match) |
-| 20002 | re-INVITE caller RTP (rebound `MediaSocket`, S10 port move) | same rule after renegotiation |
-| 4000–4001 | sipp UAS media+RTCP (pinned via `-min/-max_rtp_port`) | must equal the hardcoded `m=audio 4000` (PBX matches declared ports) |
-| 10000+ | PBX relay ports (step 4, wrap 60000) | advertised in rewritten SDP, learned from 200's `m=` |
+## Interop scenarios
 
-Both sides carry reservation comments; update both if the map changes.
+| Scenario | Checks |
+|---|---|
+| `s1_register`, `s1_register_qop` | 401 challenge, then 200 |
+| `register_wrong_password_fails`, `register_unknown_user_challenged` | bad credentials get 401, never 200 or 404 |
+| `register_nonce_replay_fails` | a replayed `Authorization` gets 401 |
+| `invite_unknown_user_challenged` | unknown caller gets 401 and nothing is forwarded |
+| `s3_unregistered` | call to an unregistered user gets 404, replayed for duplicates |
+| `s4_call_and_s5_absorb` | full call; a repeated INVITE is forwarded once |
+| `s6_cancel` | CANCEL while ringing |
+| `s7_max_forwards` | `Max-Forwards: 0` gets 483 |
+| `s8_timer_b` (slow) | silent callee: 408 after 32s |
+| `s9_rtp_relay` | RTP relayed intact in both directions |
+| `s10_reinvite` | caller moves its media port mid-call |
+| `callee_bye`, `callee_bye_rejected` | callee hangs up; caller answers 200 or 403 |
+| `garbage_datagrams_ignored` | malformed input does not disturb the PBX |
+| `no_errors` | the PBX logged no errors during the run |
 
-## Assertion tiers
-1. **sipp counters, not exit codes:** `assert_sipp_ok()`:
-   `Successful ≥ 1` and `Failed == 0`, on both UAC and UAS legs
-   (abort-BYE exits 0; see `docs/sipp-quirks.md` §6).
-2. **PBX-log growth:** `expect_log_growth()` for must-happen invariants
-   (replay, teardowns, 408), `expect_no_log_growth()` for must-stay-clean
-   ones. The log is cumulative per run, so capture before-counts.
-3. **Structured message asserts:** `parse_sipp_msg_log()` + helpers for
-   wire-shape claims (S5 branch cardinality). Never `grep/cut/sort` SIP
-   logs in shell: three separate bugs came from that pipeline.
+## Run suites serially
 
-## Scenario-author checklist
-- [ ] Register via `register()` (imported) before starting the UAS;
-      foreground order, then `sleep(1)` after UAS spawn.
-- [ ] Dialog callers go through `invite.Dialog` (sipp can't do digests):
-      handshake (bare CSeq 1 → 401 → authed CSeq 2), then drive.
-- [ ] ACK/CANCEL echo the *answered* INVITE's CSeq (2 after the 401 dance,
-      never 1: sipp aborts on mismatch).
-      Fresh in-dialog requests bump as usual (BYE CSeq 3).
-- [ ] New dialog needs a new Call-ID and fresh branch values. Never reuse
-      another scenario's.
-- [ ] UAS `recv` timeouts ≥ 15s for INVITE (PBX-side work happens first);
-      8s is fine for in-dialog steps.
-- [ ] No `<pause/>` before a `recv` (tied-pause race); keep trailing pauses
-      as regression tripwires (`wait_bye` is strict for the same reason).
-- [ ] Teardown assert (`terminated (…)`) around every dialog test.
-- [ ] `test_no_errors` stays last in `test_interop.py`: file order is run
-      order, and it judges the whole run's log.
-- [ ] New quirk found → `docs/sipp-quirks.md`. New deferred work →
-      `docs/roadmap.md`. Same PR as the test.
+Never run `zig build test` and pytest at the same time, or two pytest runs.
+Both send real UDP on loopback, and SIPp aborts on any unexpected datagram. CI
+must run them one after the other.
 
-## Negative controls
-Gates get proven, not trusted: the counter gate was validated against
-green / failed-call / zero-success / missing-file fixtures, and the
-suite carries a live wrong-password test. Any new gate helper ships with
-its own fail-closed controls.
+## Loopback ports
+
+The PBX routes by source address, so these are fixed.
+
+| Port | Owner |
+|---|---|
+| 5060 | PBX |
+| 5061 | SIPp caller and Python callers (`UAC_PORT`) |
+| 5063 | silent contact (`SILENT_PORT`); nothing listens |
+| 5070 | SIPp callee and registered contact (`UAS_PORT`) |
+| 5090, 5092 | unit-test peers (`test_alice_addr`, `test_bob_addr`) |
+| 20000 | Python caller RTP |
+| 20002 | Python caller RTP after re-INVITE |
+| 4000–4001 | SIPp callee RTP and RTCP |
+| 10000 and up | PBX relay ports |
+
+Unit tests that need to read what the PBX sends bind ephemeral ports. When
+changing the map, update `interop/conftest.py` and `src/pbx.zig` together.
+
+## What to assert
+
+1. **SIPp counters, not exit codes.** `assert_sipp_ok()` requires at least one
+   successful and no failed call. Apply it to every SIPp leg.
+2. **PBX log growth.** `expect_log_growth()` for events that must happen,
+   `expect_no_log_growth()` for ones that must not. The log is shared by the
+   whole run.
+3. **Parsed messages.** Use `parse_sipp_msg_log()` and its helpers for wire
+   format claims; do not slice SIP logs with shell tools.
+
+## New scenario checklist
+
+- Register with `register()` before starting the SIPp callee, then wait 1s.
+- Drive authenticated callers with `invite.Dialog`; SIPp cannot compute the
+  digest.
+- ACK and CANCEL use the CSeq of the authenticated INVITE (2, not 1). BYE uses
+  the next one.
+- Use a new Call-ID and new branches.
+- Give the callee's INVITE `recv` at least 15s; 8s is enough in dialog.
+- Do not put a `<pause/>` before a `recv`. Keep trailing pauses: they catch
+  unexpected messages.
+- Assert the teardown log line in every call test.
+- Keep `test_no_errors` last; tests run in file order and it checks the whole
+  log.
+- A new assertion helper needs a test showing it fails when it should.
+- Record new SIPp behavior in [sipp-quirks.md](sipp-quirks.md).

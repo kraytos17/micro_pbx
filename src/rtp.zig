@@ -1,4 +1,4 @@
-//! RTP header parsing and media session management for media relay.
+//! RTP header parsing, per-call media sessions and packet relay.
 
 const std = @import("std");
 const net = std.Io.net;
@@ -7,23 +7,28 @@ const transport = @import("transport.zig");
 
 const log = std.log.scoped(.rtp);
 
-/// Parsed RTP packet header.
+/// Fixed 12-byte RTP header; multi-byte fields are native-endian once parsed.
 pub const Header = packed struct {
+    /// Number of 4-byte CSRC entries after the fixed header.
     csrc_count: u4,
+    /// Set if a header extension follows the CSRC list.
     extension: u1,
+    /// Set if the payload ends in padding.
     padding: u1,
     version: u2,
     payload_type: u7,
     marker: u1,
     sequence: u16,
     timestamp: u32,
+    /// Synchronization source identifier.
     ssrc: u32,
 
+    /// Parses the fixed header. Returns error.PacketTooShort or
+    /// error.InvalidVersion.
     pub fn parse(data: []const u8) !Header {
         if (data.len < 12) return error.PacketTooShort;
         const h = std.mem.bytesAsValue(Header, data[0..12]);
         var parsed = h.*;
-
         parsed.sequence = std.mem.bigToNative(u16, parsed.sequence);
         parsed.timestamp = std.mem.bigToNative(u32, parsed.timestamp);
         parsed.ssrc = std.mem.bigToNative(u32, parsed.ssrc);
@@ -31,6 +36,8 @@ pub const Header = packed struct {
         return parsed;
     }
 
+    /// Returns the payload of packet `data` without CSRCs, extension or
+    /// padding; borrows `data`, "" if truncated.
     pub fn payload(self: *const Header, data: []const u8) []const u8 {
         var header_len: usize = 12 + (self.csrc_count * 4);
         if (self.extension == 1) {
@@ -51,36 +58,40 @@ pub const Header = packed struct {
     }
 };
 
-/// One active media leg, keyed by SIP Call-ID.
-///
-/// UA endpoints (caller_*/callee_*) are the real party addresses: matching
-/// and forwarding always use these. relay_* are PBX-bound ports advertised
-/// in rewritten SDPs; media flows UA -> PBX relay -> UA.
+/// Media state of one call, keyed by SIP Call-ID. Media flows
+/// UA -> PBX relay port -> UA.
 pub const Session = struct {
+    /// Borrows the owning map's key.
     call_id: []u8,
+    /// Caller's media address, from its SDP.
     caller_ip: net.IpAddress,
-    /// Caller's UA media port (from its SDP). Never changes.
+    /// Caller's media port, from its SDP.
     caller_rtp_port: u16,
+    /// Callee's media address; unspecified until answered.
     callee_ip: net.IpAddress,
-    /// Callee's UA media port (from its 200 OK SDP). 0 until answered.
+    /// Callee's media port; 0 until answered.
     callee_rtp_port: u16,
-    /// PBX-bound relay ports advertised to caller / callee respectively.
+    /// PBX relay port advertised to the caller.
     relay_caller_port: u16,
+    /// PBX relay port advertised to the callee.
     relay_callee_port: u16,
-    /// Relay sockets, opened on ACK. Owned here: closed exactly once by
-    /// removeSession/deinit, never copied elsewhere (fd discipline).
+    /// Relay socket facing the caller; owned, closed by removeSession/deinit.
     caller_sock: ?transport.UdpSocket,
+    /// Relay socket facing the callee; owned, closed by removeSession/deinit.
     callee_sock: ?transport.UdpSocket,
     caller_payload_type: u7,
+    /// 0 until answered.
     callee_payload_type: u7,
 };
 
 /// Allocates and tracks RTP sessions and their relay ports.
 pub const Sessions = struct {
     sessions: std.StringHashMap(Session),
+    /// Base of the next relay port pair.
     next_port: u16,
     allocator: std.mem.Allocator,
 
+    /// Returns an empty table.
     pub fn init(allocator: std.mem.Allocator) Sessions {
         return .{
             .sessions = std.StringHashMap(Session).init(allocator),
@@ -89,6 +100,7 @@ pub const Sessions = struct {
         };
     }
 
+    /// Closes all relay sockets and frees all sessions.
     pub fn deinit(self: *Sessions) void {
         var it = self.sessions.iterator();
         while (it.next()) |entry| {
@@ -99,6 +111,8 @@ pub const Sessions = struct {
         self.sessions.deinit();
     }
 
+    /// Adds an unanswered session with a new relay port pair and returns a
+    /// copy of it; use getSession to mutate. Fails on OOM.
     pub fn createSession(
         self: *Sessions,
         call_id: []const u8,
@@ -110,7 +124,6 @@ pub const Sessions = struct {
         const relay_caller = self.next_port;
         const relay_callee = self.next_port + 2;
         self.next_port += 4;
-
         const call_id_owned = try self.allocator.dupe(u8, call_id);
         errdefer self.allocator.free(call_id_owned);
         const session = Session{
@@ -118,8 +131,7 @@ pub const Sessions = struct {
             .caller_ip = caller_ip,
             .caller_rtp_port = caller_port,
             .callee_ip = .{ .ip4 = net.Ip4Address.unspecified(0) },
-            // Unknown until the callee answers; the port-0 guard in the
-            // relay path depends on this sentinel.
+            // Port 0 means unanswered; relayPacket relies on it.
             .callee_rtp_port = 0,
             .relay_caller_port = relay_caller,
             .relay_callee_port = relay_callee,
@@ -133,12 +145,12 @@ pub const Sessions = struct {
         return session;
     }
 
+    /// Returns the session, or null. The pointer is invalidated by table changes.
     pub fn getSession(self: *Sessions, call_id: []const u8) ?*Session {
         return self.sessions.getPtr(call_id);
     }
 
-    /// Records the caller's renegotiated media endpoint (from a re-INVITE
-    /// SDP). Mirror of setCallee; relay ports and sockets are untouched.
+    /// Updates the caller's media endpoint after a re-INVITE.
     /// Unknown calls are ignored.
     pub fn setCaller(
         self: *Sessions,
@@ -153,7 +165,7 @@ pub const Sessions = struct {
         session.caller_payload_type = caller_pt;
     }
 
-    /// Records the callee's answered media endpoint (from its 200 OK SDP).
+    /// Records the callee's media endpoint from its answer SDP.
     /// Unknown calls are ignored.
     pub fn setCallee(
         self: *Sessions,
@@ -168,9 +180,8 @@ pub const Sessions = struct {
         session.callee_payload_type = callee_pt;
     }
 
-    /// True while any session holds open relay sockets: the run loop must
-    /// wake on RTP cadence instead of sleeping to the next SIP timeout,
-    /// or media sits unread in kernel buffers between SIP events.
+    /// Returns true if any relay socket is open, so the run loop must poll
+    /// for media.
     pub fn hasOpenRelays(self: *Sessions) bool {
         var it = self.sessions.iterator();
         while (it.next()) |entry| {
@@ -180,6 +191,7 @@ pub const Sessions = struct {
         return false;
     }
 
+    /// Closes the call's relay sockets and removes it, if present.
     pub fn removeSession(self: *Sessions, call_id: []const u8) void {
         if (self.sessions.getPtr(call_id)) |session| {
             if (session.caller_sock) |*sock| sock.deinit();
@@ -192,8 +204,8 @@ pub const Sessions = struct {
         }
     }
 
-    /// Polls every relay socket once (non-blocking). Routing resolves
-    /// positionally per session: no scans, no borrows beyond the entry.
+    /// Reads at most one packet from each relay socket into `rtp_buf` and
+    /// relays it; receive and send errors are ignored.
     pub fn drain(self: *Sessions, sip_socket: *transport.UdpSocket, rtp_buf: []u8) void {
         const poll = transport.pollTimeout();
         var it = self.sessions.iterator();
@@ -213,15 +225,10 @@ pub const Sessions = struct {
     }
 };
 
-/// Routes one RTP packet for a single session leg. Caller and callee legs
-/// are matched by exact UA endpoint; anything else is dropped. No map
-/// access here: the drain loop already holds the session, so routing is
-/// positional (O(1), no scans, no borrow conflicts).
-///
-/// Forwards emanate from the destination leg's relay socket when open, so
-/// replies (echo, RTCP) return to a polled socket instead of the SIP
-/// socket (where they would hit the SIP parser and die). Before ACK opens
-/// the sockets, early media falls back to the SIP socket one-way.
+/// Forwards an RTP packet to the other party if `from` matches a party's IPv4
+/// address and port, else drops it. Sends from the destination's relay socket
+/// so replies return there, or from `sip_socket` if it is not open yet.
+/// Returns header parse and send errors.
 pub fn relayPacket(
     packet: []const u8,
     from: net.IpAddress,
@@ -277,8 +284,6 @@ test "RTP header parse basic" {
 }
 
 test "RTP payload with extension header skips extension bytes" {
-    // Version 2, X=1, no CSRC, PT=0
-    // 12-byte header, then 4-byte ext header (ext len = 1 word), then 4 ext bytes, then 4 payload bytes
     var buf: [20]u8 = @splat(0);
     buf[0] = 0x90; // V=2, X=1
     buf[1] = 0x00;
@@ -289,13 +294,12 @@ test "RTP payload with extension header skips extension bytes" {
     buf[10] = 0x00;
     buf[11] = 0x00;
 
-    // extension header: profile (2 bytes) + length in 32-bit words (big-endian 0x0001)
+    // Extension header: profile, then length in 32-bit words.
     buf[12] = 0xBE;
     buf[13] = 0xDE;
     buf[14] = 0x00;
     buf[15] = 0x01;
 
-    // 4 bytes of extension data
     buf[16] = 0xAA;
     buf[17] = 0xBB;
     buf[18] = 0xCC;
@@ -318,19 +322,17 @@ test "RTP payload with extension returns trailing payload" {
     buf[10] = 0x00;
     buf[11] = 0x00;
 
-    // ext header: length = 1 word
+    // Extension length: 1 word.
     buf[12] = 0xBE;
     buf[13] = 0xDE;
     buf[14] = 0x00;
     buf[15] = 0x01;
 
-    // 4 bytes extension data
     buf[16] = 0xAA;
     buf[17] = 0xBB;
     buf[18] = 0xCC;
     buf[19] = 0xDD;
 
-    // 4 bytes of actual payload
     buf[20] = 0x11;
     buf[21] = 0x22;
     buf[22] = 0x33;
@@ -343,8 +345,6 @@ test "RTP payload with extension returns trailing payload" {
 }
 
 test "RTP payload strips padding" {
-    // V=2, P=1, no extension, no CSRC
-    // 12-byte header + 4 payload bytes + 2 pad bytes (last byte = pad length)
     var buf: [18]u8 = @splat(0);
     buf[0] = 0xA0; // V=2, P=1
     buf[1] = 0x00;
@@ -377,7 +377,6 @@ test "RTP relay matches by IP and port, not port alone" {
     _ = try sessions.createSession("call-1", 20000, caller_ip, 0);
     const session = sessions.getSession("call-1").?;
 
-    // Destination socket that should receive the forwarded packet
     var dest = try transport.UdpSocket.init(std.testing.io, 0);
     defer dest.deinit();
     const dest_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(dest.socket.address.ip4.port) };
@@ -389,20 +388,16 @@ test "RTP relay matches by IP and port, not port alone" {
 
     const packet = [_]u8{ 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03 };
 
-    // Matching (IP, port) forwards the packet
     const matching_from = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address{ .bytes = .{ 192, 168, 1, 10 }, .port = 20000 } };
     try relayPacket(&packet, matching_from, session, &relay);
     var recv_buf: [64]u8 = undefined;
     const received = try dest.recvFrom(&recv_buf);
     try std.testing.expectEqual(@as(usize, 15), received.data.len);
 
-    // Same RTP port but different IP must NOT forward (cross-talk guard)
     const wrong_ip = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address{ .bytes = .{ 192, 168, 1, 99 }, .port = 20000 } };
     try relayPacket(&packet, wrong_ip, session, &relay);
 
-    // A matching packet forwarded now should arrive with no extra packet ahead
-    // of it: if wrong_ip had been forwarded, this receive would see that packet
-    // instead of the one we just sent.
+    // Had wrong_ip been forwarded, its packet would be queued ahead of this one.
     try relayPacket(&packet, matching_from, session, &relay);
     const second = try dest.recvFrom(&recv_buf);
     try std.testing.expectEqual(@as(usize, 15), second.data.len);
@@ -413,7 +408,6 @@ test "RTP relay forwards callee to caller with intact bytes" {
     var sessions = Sessions.init(std.testing.allocator);
     defer sessions.deinit();
 
-    // Destination socket standing in for the caller side.
     var dest = try transport.UdpSocket.init(std.testing.io, 0);
     defer dest.deinit();
     const dest_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(dest.socket.address.ip4.port) };
@@ -446,7 +440,6 @@ test "RTP relay drops caller packet before callee SDP arrives" {
     const caller_ip = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address{ .bytes = .{ 192, 168, 1, 10 }, .port = 5070 } };
     _ = try sessions.createSession("call-nocallee", 20000, caller_ip, 0);
 
-    // Fresh sessions carry the unspecified sentinel, never undefined memory.
     const session = sessions.getSession("call-nocallee").?;
     try std.testing.expectEqual(@as(u16, 0), session.callee_ip.ip4.port);
 
@@ -456,11 +449,9 @@ test "RTP relay drops caller packet before callee SDP arrives" {
     const packet = [_]u8{ 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 };
     const matching_from = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address{ .bytes = .{ 192, 168, 1, 10 }, .port = 20000 } };
 
-    // Must return normally (no send target exists) and leave the session alone.
     try relayPacket(&packet, matching_from, session, &relay);
     try std.testing.expectEqual(@as(u16, 0), session.callee_ip.ip4.port);
 
-    // Nothing was emitted toward the relay socket itself either.
     var recv_buf: [64]u8 = undefined;
     const res = relay.recvFromTimeout(&recv_buf, transport.pollTimeout());
     try std.testing.expectError(error.Timeout, res);
@@ -500,7 +491,6 @@ test "setCallee records the answered endpoint, ignores unknown calls" {
     const caller_ip = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address{ .bytes = .{ 192, 168, 1, 10 }, .port = 5070 } };
     _ = try sessions.createSession("call-1", 20000, caller_ip, 0);
 
-    // Pre-answer sentinel: unknown callee port.
     try std.testing.expectEqual(@as(u16, 0), sessions.getSession("call-1").?.callee_rtp_port);
 
     const callee_ip = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address{ .bytes = .{ 192, 168, 1, 20 }, .port = 5072 } };
@@ -511,7 +501,6 @@ test "setCallee records the answered endpoint, ignores unknown calls" {
     try std.testing.expectEqual(@as(u16, 4000), session.callee_rtp_port);
     try std.testing.expectEqual(@as(u7, 8), session.callee_payload_type);
 
-    // Unknown call IDs are silently ignored.
     sessions.setCallee("call-missing", callee_ip, 4000, 8);
 }
 
@@ -520,8 +509,6 @@ test "RTP relay end-to-end through session sockets, mismatched UA ports" {
     var sessions = Sessions.init(std.testing.allocator);
     defer sessions.deinit();
 
-    // Two UAs on ephemeral loopback ports (deliberately different numbers,
-    // and different from the PBX relay range starting at 10000).
     var caller = try transport.UdpSocket.init(io, 0);
     defer caller.deinit();
     const caller_port = caller.socket.address.ip4.port;
@@ -536,12 +523,11 @@ test "RTP relay end-to-end through session sockets, mismatched UA ports" {
     _ = try sessions.createSession("call-e2e", caller_port, caller_ip, 0);
     sessions.setCallee("call-e2e", callee_ip, callee_port, 0);
 
-    // Open relay sockets the way onAck does.
     const session = sessions.getSession("call-e2e").?;
     session.caller_sock = try transport.UdpSocket.init(io, session.relay_caller_port);
     session.callee_sock = try transport.UdpSocket.init(io, session.relay_callee_port);
 
-    // Stands in for the SIP socket: source of relayed sends.
+    // Stands in for the SIP socket.
     var out = try transport.UdpSocket.init(io, 0);
     defer out.deinit();
 
@@ -550,13 +536,11 @@ test "RTP relay end-to-end through session sockets, mismatched UA ports" {
     const pkt1 = [_]u8{ 0x80, 0x00, 0x12, 0x34, 0, 0, 0, 1, 0, 0, 0, 7, 0xAA, 0xBB };
     const pkt2 = [_]u8{ 0x80, 0x08, 0x56, 0x78, 0, 0, 0, 2, 0, 0, 0, 9, 0xCC, 0xDD };
 
-    // Caller -> relay -> callee.
     try caller.sendTo(&pkt1, .{ .ip4 = std.Io.net.Ip4Address.loopback(session.relay_caller_port) });
     sessions.drain(&out, &rtp_buf);
     const got1 = try callee.recvFromTimeout(&recv_buf, transport.timeoutMs(2000));
     try std.testing.expectEqualStrings(&pkt1, got1.data);
 
-    // Callee -> relay -> caller.
     try callee.sendTo(&pkt2, .{ .ip4 = std.Io.net.Ip4Address.loopback(session.relay_callee_port) });
     sessions.drain(&out, &rtp_buf);
     const got2 = try caller.recvFromTimeout(&recv_buf, transport.timeoutMs(2000));
@@ -572,10 +556,8 @@ test "hasOpenRelays tracks relay socket lifetime" {
 
     const loopback = std.Io.net.Ip4Address.loopback(0);
     _ = try sessions.createSession("call-relayq", 20000, .{ .ip4 = loopback }, 0);
-    // Session exists but no sockets yet (they open on ACK): still quiet.
     try std.testing.expect(!sessions.hasOpenRelays());
 
-    // Ephemeral sockets stand in for relay binds (no fixed ports in tests).
     const session = sessions.getSession("call-relayq").?;
     session.caller_sock = try transport.UdpSocket.init(io, 0);
     session.callee_sock = try transport.UdpSocket.init(io, 0);

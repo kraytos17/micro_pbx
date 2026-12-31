@@ -6,11 +6,12 @@ const msg = @import("message.zig");
 
 const log = std.log.scoped(.parser);
 
+/// Parses one SIP message. The result borrows `buf`.
+/// Errors: MalformedStartLine, UnknownMethod, InvalidCSeq.
 pub fn parse(buf: []const u8) !msg.Message {
     const sep = std.mem.find(u8, buf, "\r\n\r\n") orelse return error.MalformedStartLine;
     const header_section = buf[0..sep];
     const body = if (sep + 4 < buf.len) buf[sep + 4 ..] else "";
-
     var lines = std.mem.splitSequence(u8, header_section, "\r\n");
     const start_line = lines.next() orelse return error.MalformedStartLine;
     if (std.mem.startsWith(u8, start_line, "SIP/")) {
@@ -22,6 +23,7 @@ pub fn parse(buf: []const u8) !msg.Message {
     }
 }
 
+/// Builds a request from its request line, remaining header lines and body.
 fn parseRequest(
     start: []const u8,
     lines: *std.mem.SplitIterator(u8, .sequence),
@@ -60,6 +62,7 @@ fn parseRequest(
     return req;
 }
 
+/// Builds a response from its status line, remaining header lines and body.
 fn parseResponse(
     start: []const u8,
     lines: *std.mem.SplitIterator(u8, .sequence),
@@ -76,6 +79,7 @@ fn parseResponse(
     const reason_start = status_str.len + 1 + version.len + 1;
     // The SP after the status code is mandatory, even with an empty reason.
     if (reason_start > start.len) return error.MalformedStartLine;
+
     const reason_end = std.mem.find(u8, start, "\r\n") orelse start.len;
     const reason = std.mem.trim(u8, start[reason_start..reason_end], " ");
     var resp = msg.Response{
@@ -99,6 +103,7 @@ fn parseResponse(
     return resp;
 }
 
+/// Fills `out` from header lines, accepting compact forms; unknown headers are skipped.
 fn parseRequestHeaders(out: *msg.Request, lines: *std.mem.SplitIterator(u8, .sequence)) !void {
     while (lines.next()) |line| {
         if (line.len == 0) break;
@@ -106,10 +111,10 @@ fn parseRequestHeaders(out: *msg.Request, lines: *std.mem.SplitIterator(u8, .seq
         const colon = std.mem.findScalar(u8, line, ':') orelse continue;
         const key = std.mem.trim(u8, line[0..colon], " ");
         const value = std.mem.trim(u8, line[colon + 1 ..], " ");
-
         var key_lower_buf: [64]u8 = undefined;
         // No header we read is this long; lowerString asserts it fits.
         if (key.len > key_lower_buf.len) continue;
+
         const key_lower = std.ascii.lowerString(&key_lower_buf, key);
         if (std.mem.eql(u8, key_lower, "via") or std.mem.eql(u8, key_lower, "v")) {
             if (out.via.len == 0) {
@@ -143,6 +148,7 @@ fn parseRequestHeaders(out: *msg.Request, lines: *std.mem.SplitIterator(u8, .seq
     }
 }
 
+/// Response counterpart of `parseRequestHeaders`.
 fn parseResponseHeaders(out: *msg.Response, lines: *std.mem.SplitIterator(u8, .sequence)) !void {
     while (lines.next()) |line| {
         if (line.len == 0) break;
@@ -150,10 +156,10 @@ fn parseResponseHeaders(out: *msg.Response, lines: *std.mem.SplitIterator(u8, .s
         const colon = std.mem.findScalar(u8, line, ':') orelse continue;
         const key = std.mem.trim(u8, line[0..colon], " ");
         const value = std.mem.trim(u8, line[colon + 1 ..], " ");
-
         var key_lower_buf: [64]u8 = undefined;
         // No header we read is this long; lowerString asserts it fits.
         if (key.len > key_lower_buf.len) continue;
+
         const key_lower = std.ascii.lowerString(&key_lower_buf, key);
         if (std.mem.eql(u8, key_lower, "via") or std.mem.eql(u8, key_lower, "v")) {
             if (out.via.len == 0) {
@@ -179,6 +185,7 @@ fn parseResponseHeaders(out: *msg.Response, lines: *std.mem.SplitIterator(u8, .s
     }
 }
 
+/// Returns the value of the `;name=value` parameter with exactly that name, or null.
 fn extractParam(value: []const u8, name: []const u8) ?[]const u8 {
     var it = std.mem.splitScalar(u8, value, ';');
     while (it.next()) |part| {
@@ -191,30 +198,27 @@ fn extractParam(value: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Branch of the first Via value in a (possibly folded) Via line.
-/// A folded line ("Via: A, B") carries one branch per value; the first
-/// belongs to this (top) Via. Via params never contain commas, so splitting
-/// on the first comma is safe.
+/// Branch of the first value in a Via line, which may be comma-folded; "" if none.
 fn firstBranch(value: []const u8) []const u8 {
     var vals = std.mem.splitScalar(u8, value, ',');
     const first = std.mem.trim(u8, vals.next() orelse return "", " ");
     return extractParam(first, "branch") orelse "";
 }
 
-/// Branch of the second Via value in a folded Via line, or "".
+/// Branch of the second value in a comma-folded Via line, or "".
 fn secondBranch(value: []const u8) []const u8 {
     var vals = std.mem.splitScalar(u8, value, ',');
     _ = vals.next();
-
     const second = std.mem.trim(u8, vals.next() orelse return "", " ");
     return extractParam(second, "branch") orelse "";
 }
 
+/// Sets `cseq_num` and `cseq_method` on a request or response.
+/// Errors: InvalidCSeq, UnknownMethod.
 fn parseCSeq(out: anytype, value: []const u8) !void {
     var tokens = std.mem.splitScalar(u8, value, ' ');
     const num_str = tokens.next() orelse return error.InvalidCSeq;
     const method_str = tokens.next() orelse return error.InvalidCSeq;
-
     out.cseq_num = std.fmt.parseInt(u32, num_str, 10) catch return error.InvalidCSeq;
     out.cseq_method = try msg.Method.fromSlice(method_str);
 }

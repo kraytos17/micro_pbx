@@ -13,17 +13,19 @@ fn nowMs(io: Io) i64 {
     return std.Io.Timestamp.now(io, std.Io.Clock.real).toMilliseconds();
 }
 
-// RFC 3261 SIP Timer Values (in milliseconds)
-pub const t1_ms: u32 = 500; // RTT estimate
-pub const t2_ms: u32 = 4000; // Maximum retransmit interval
-pub const timer_b_ms: u32 = 32000; // INVITE client timeout
-pub const timer_c_ms: u32 = 181_000; // Ring limit after a provisional (must exceed 3 min)
-pub const timer_f_ms: u32 = 32000; // Non-INVITE client timeout
-pub const timer_d_ms: u32 = 32000; // Wait time for response retransmit
-
-// Bounds unauthenticated table growth (INVITE floods, 404/error caches).
-// At the cap, creation fails and callers degrade gracefully; worst-case
-// memory stays under ~2MB. Tunable.
+/// RTT estimate and initial retransmit interval (ms).
+pub const t1_ms: u32 = 500;
+/// Maximum retransmit interval (ms).
+pub const t2_ms: u32 = 4000;
+/// INVITE client timeout (ms).
+pub const timer_b_ms: u32 = 32000;
+/// Ring limit after a provisional (ms); must exceed 3 minutes.
+pub const timer_c_ms: u32 = 181_000;
+/// Non-INVITE client timeout (ms).
+pub const timer_f_ms: u32 = 32000;
+/// How long a completed transaction is kept to absorb retransmissions (ms).
+pub const timer_d_ms: u32 = 32000;
+/// Table cap, bounding memory use by unauthenticated traffic.
 pub const max_transactions: usize = 512;
 
 /// Uniquely identifies a transaction by branch ID and method.
@@ -31,10 +33,12 @@ pub const TransactionId = struct {
     branch: []const u8,
     method: msg.Method,
 
+    /// True when both branch and method match.
     pub fn eql(a: TransactionId, b: TransactionId) bool {
         return std.mem.eql(u8, a.branch, b.branch) and a.method == b.method;
     }
 
+    /// Hashes branch and method.
     pub fn hash(self: TransactionId) u64 {
         var hasher = std.hash.Wyhash.init(0);
         hasher.update(self.branch);
@@ -43,12 +47,15 @@ pub const TransactionId = struct {
     }
 };
 
+/// Hash map context for `TransactionId` keys.
 pub const TransactionIdContext = struct {
+    /// Delegates to `TransactionId.hash`.
     pub fn hash(self: @This(), key: TransactionId) u64 {
         _ = self;
         return key.hash();
     }
 
+    /// Delegates to `TransactionId.eql`.
     pub fn eql(self: @This(), a: TransactionId, b: TransactionId) bool {
         _ = self;
         return a.eql(b);
@@ -72,25 +79,28 @@ pub const TransactionType = enum {
 
 /// Mutable per-transaction state: buffers, timers, and retransmission counters.
 pub const Transaction = struct {
+    /// Owns `id.branch`.
     id: TransactionId,
     state: TransactionState,
     txn_type: TransactionType,
+    /// Owned copy of the request, resent on retransmission.
     request_buf: []u8,
+    /// Owned copy of the cached response, if any.
     response_buf: ?[]u8,
     remote_addr: net.IpAddress,
     retransmit_count: u8,
+    /// Time (ms) of the next timer action.
     next_fire_at_ms: i64,
+    /// Current retransmit interval.
     t1_ms: u32 = 500,
-    /// Wall-clock creation time. Timer B/F fire at 64*T1 *elapsed* (RFC 3261
-    /// §17.1.1.2/§17.1.2.2) — not after N retransmits, which backoff would
-    /// stretch to minutes.
+    /// Creation time (ms); Timer B/F are measured from here.
     created_at_ms: i64,
     /// A 1xx arrived: the peer has the INVITE, so it may be CANCELled.
     provisional: bool = false,
 };
 
-/// A single firing timer: the request bytes to resend and where to send them.
-/// Slices borrow map memory; resend before any mutation or removal.
+/// Request bytes to resend and their destination.
+/// Slices borrow the transaction; send before mutating or removing it.
 pub const Retransmission = struct {
     branch: []const u8,
     method: msg.Method,
@@ -98,16 +108,15 @@ pub const Retransmission = struct {
     addr: net.IpAddress,
 };
 
-/// One timer event from tick(): either a request to retransmit or an
-/// expired (Timer B/F) transaction. Payloads borrow map memory; act on
-/// them before any mutation or removal (same discipline as Retransmission).
+/// A timer event: a retransmission or a timed-out transaction.
+/// Payloads borrow the transaction; act before mutating or removing it.
 pub const TickEvent = union(enum) {
     retransmit: Retransmission,
     expired: TransactionId,
 };
 
-/// Builds a transaction value, duping buffers into `alloc` (heap for the
-/// server cache, dialog arena for client legs). Pure apart from allocation.
+/// Builds a transaction, copying `branch` and `request_buf` into `alloc`,
+/// which owns them.
 pub fn makeTransaction(
     alloc: std.mem.Allocator,
     now_ms: i64,
@@ -136,8 +145,7 @@ pub fn makeTransaction(
     };
 }
 
-/// Advances a single transaction; returns its timer event, if any.
-/// Shared by the server-map driver below and dialog-scoped timer passes.
+/// Advances one transaction's timers; returns its event, if any.
 /// Returned slices borrow the transaction: act before mutating it.
 pub fn tickOne(now_ms: i64, id: TransactionId, txn: *Transaction) ?TickEvent {
     if (txn.state == .terminated) return null;
@@ -147,14 +155,14 @@ pub fn tickOne(now_ms: i64, id: TransactionId, txn: *Transaction) ?TickEvent {
         }
         return null;
     }
-    // After a provisional nothing is retransmitted; only Timer C remains.
+    // In proceeding nothing is retransmitted; next_fire_at_ms is the Timer C deadline.
     if (txn.state == .proceeding) {
         if (now_ms < txn.next_fire_at_ms) return null;
         txn.state = .terminated;
         return .{ .expired = id };
     }
-    // Timer B/F lapse ends the transaction regardless of schedule: with
-    // capped backoff the next retransmit can sit past the 64*T1 deadline.
+
+    // Checked before the schedule: the next retransmit can fall past this deadline.
     const timeout_ms: i64 = if (txn.txn_type == .invite) timer_b_ms else timer_f_ms;
     if (now_ms - txn.created_at_ms >= timeout_ms) {
         txn.state = .terminated;
@@ -164,10 +172,8 @@ pub fn tickOne(now_ms: i64, id: TransactionId, txn: *Transaction) ?TickEvent {
 
     txn.retransmit_count += 1;
     const new_t1 = @min(txn.t1_ms * 2, t2_ms);
-
     txn.t1_ms = new_t1;
     txn.next_fire_at_ms = now_ms + new_t1;
-
     return .{ .retransmit = .{
         .branch = txn.id.branch,
         .method = txn.id.method,
@@ -178,10 +184,13 @@ pub fn tickOne(now_ms: i64, id: TransactionId, txn: *Transaction) ?TickEvent {
 
 /// Drives timer-driven retransmission and response caching for all transactions.
 pub const TransactionLayer = struct {
+    /// Keys share the branch slice owned by their value.
     map: std.HashMap(TransactionId, Transaction, TransactionIdContext, 80),
+    /// Owns the map and all transaction buffers.
     allocator: std.mem.Allocator,
     io: Io,
 
+    /// Returns an empty layer.
     pub fn init(allocator: std.mem.Allocator, io: Io) TransactionLayer {
         return .{
             .map = std.HashMap(TransactionId, Transaction, TransactionIdContext, 80).init(allocator),
@@ -190,6 +199,7 @@ pub const TransactionLayer = struct {
         };
     }
 
+    /// Frees every transaction and the map.
     pub fn deinit(self: *TransactionLayer) void {
         var it = self.map.iterator();
         while (it.next()) |entry| {
@@ -202,10 +212,13 @@ pub const TransactionLayer = struct {
         self.map.deinit();
     }
 
+    /// True if a transaction with this id already exists.
     pub fn isRetransmission(self: *TransactionLayer, id: TransactionId) bool {
         return self.map.contains(id);
     }
 
+    /// Adds a non-INVITE transaction, copying `branch` and `request_buf`.
+    /// Errors: TransactionTableFull at `max_transactions`, or OutOfMemory.
     pub fn createNonInviteTransaction(
         self: *TransactionLayer,
         branch: []const u8,
@@ -219,13 +232,8 @@ pub const TransactionLayer = struct {
         try self.map.put(t.id, t);
     }
 
-    /// Caches a response on an existing transaction for retransmission replies.
-    /// Marks the entry completed with a Timer-D deadline: cache entries are
-    /// server-side answer records, not client transactions — leaving them
-    /// trying would spontaneously retransmit the cached response on backoff
-    /// schedule (a stale 404 arriving mid-suite killed a strict wait once).
-    /// Replay reads response_buf regardless of state (isRetransmission is
-    /// map membership), so caching behavior is unchanged.
+    /// Caches a copy of `response_buf` and marks the transaction completed,
+    /// expiring after Timer D. No-op if the transaction does not exist.
     pub fn storeResponse(
         self: *TransactionLayer,
         branch: []const u8,
@@ -247,6 +255,7 @@ pub const TransactionLayer = struct {
         entry.next_fire_at_ms = nowMs(self.io) + timer_d_ms;
     }
 
+    /// Returns the matching transaction; the pointer is invalidated by map changes.
     pub fn getTransaction(
         self: *TransactionLayer,
         branch: []const u8,
@@ -259,10 +268,8 @@ pub const TransactionLayer = struct {
         return self.map.getPtr(id);
     }
 
-    /// Returns the time (ms) until the earliest pending transaction timeout:
-    /// either the next retransmit fire or a Timer B/F/D lapse, whichever
-    /// comes first. Without the lapse term, capped backoff could sleep past
-    /// a 32s deadline by up to T2 (4s).
+    /// Milliseconds until the next retransmit or timer expiry, at least 0
+    /// and at most Timer D.
     pub fn nextTimeout(self: *TransactionLayer) i64 {
         var min_timeout: i64 = timer_d_ms;
         const now_ms = nowMs(self.io);
@@ -282,8 +289,7 @@ pub const TransactionLayer = struct {
         return min_timeout;
     }
 
-    /// Advances timers; returns the next timer event, if any.
-    /// Thin driver over tickOne; dialog-scoped passes share the step.
+    /// Advances timers until one produces an event and returns it, else null.
     pub fn tick(
         self: *TransactionLayer,
     ) ?TickEvent {
@@ -297,6 +303,7 @@ pub const TransactionLayer = struct {
         return null;
     }
 
+    /// Removes and frees the matching transaction, if any.
     pub fn removeTransaction(self: *TransactionLayer, branch: []const u8, method: msg.Method) void {
         const id: TransactionId = .{
             .branch = branch,
@@ -311,9 +318,9 @@ pub const TransactionLayer = struct {
         }
     }
 
-    /// Removes all terminated transactions, freeing their buffers.
-    /// Collects keys first so removal never runs mid-iteration.
+    /// Removes and frees all terminated transactions.
     pub fn sweepTerminated(self: *TransactionLayer) !void {
+        // Collected first: removal would invalidate the iterator.
         var dead: std.ArrayList(TransactionId) = .empty;
         defer dead.deinit(self.allocator);
 
@@ -430,7 +437,6 @@ test "tick retransmits overdue invite transaction with backoff" {
     const addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address{ .bytes = .{ 192, 168, 1, 100 }, .port = 5060 } };
 
     try layer.createNonInviteTransaction(branch, .INVITE, request, addr);
-    // Force the timer overdue without real sleeping.
     layer.getTransaction(branch, .INVITE).?.next_fire_at_ms = 0;
 
     const fired = layer.tick();
@@ -472,20 +478,16 @@ test "tick terminates invite transaction after Timer B" {
     const request = "INVITE sip:test@pbx.local SIP/2.0\r\n\r\n";
     const addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address{ .bytes = .{ 192, 168, 1, 100 }, .port = 5060 } };
 
-    // Invite-typed entry via makeTransaction (createInviteTransaction is gone;
-    // only the dialog path creates client transactions now). Creation time
-    // is real: Timer B must be far off for the first half of the test.
+    // Real creation time keeps Timer B far off for the first tick.
     const now_ms = std.Io.Timestamp.now(io, std.Io.Clock.real).toMilliseconds();
     var t = try makeTransaction(std.testing.allocator, now_ms, branch, .INVITE, .invite, request, addr);
     t.next_fire_at_ms = 0;
     try layer.map.put(t.id, t);
 
-    // Fresh transaction retransmits while Timer B is far off.
     const fired = layer.tick();
     try std.testing.expect(fired != null);
     try std.testing.expect(fired.? == .retransmit);
 
-    // Backdate creation past 64*T1: the next fire expires instead.
     const txn = layer.getTransaction(branch, .INVITE).?;
     txn.created_at_ms = now_ms - timer_b_ms - 1;
     txn.next_fire_at_ms = 0;
@@ -524,8 +526,7 @@ test "nextTimeout surfaces a lapsed Timer B ahead of schedule" {
 
     try layer.createNonInviteTransaction(branch, .INVITE, request, addr);
     const txn = layer.getTransaction(branch, .INVITE).?;
-    // Retransmit scheduled far out, but Timer B already lapsed: the
-    // deadline must win so expiry isn't delayed a full backoff interval.
+    // The lapsed Timer B must win over the later retransmit.
     txn.next_fire_at_ms = std.Io.Timestamp.now(io, std.Io.Clock.real).toMilliseconds() + 4000;
     txn.created_at_ms = std.Io.Timestamp.now(io, std.Io.Clock.real).toMilliseconds() - timer_b_ms - 1;
     try std.testing.expectEqual(@as(i64, 0), layer.nextTimeout());

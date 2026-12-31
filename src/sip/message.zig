@@ -14,6 +14,7 @@ pub const Method = enum {
     OPTIONS,
     MESSAGE,
 
+    /// Parses a case-sensitive method name; error.UnknownMethod otherwise.
     pub fn fromSlice(s: []const u8) !Method {
         if (std.mem.eql(u8, s, "REGISTER")) return .REGISTER;
         if (std.mem.eql(u8, s, "INVITE")) return .INVITE;
@@ -25,6 +26,7 @@ pub const Method = enum {
         return error.UnknownMethod;
     }
 
+    /// Returns the method name as a static string.
     pub fn toSlice(self: Method) []const u8 {
         return @tagName(self);
     }
@@ -39,6 +41,7 @@ pub const ResponseClass = enum {
     server_error,
     global_error,
 
+    /// Classifies a status code; anything outside 1xx-5xx is global_error.
     pub fn of(code: u16) ResponseClass {
         return switch (code / 100) {
             1 => .provisional,
@@ -51,47 +54,63 @@ pub const ResponseClass = enum {
     }
 };
 
-/// Parsed SIP request headers.
+/// A parsed SIP request. All slices borrow the parsed buffer.
 pub const Request = struct {
     method: Method,
     request_uri: []const u8,
+    /// Value of the first Via header line.
     via: []const u8,
+    /// Branch parameter of the top Via, or "".
     via_branch: []const u8,
-    /// Branch of the second Via, if present. On responses arriving at the
-    /// PBX this is the caller's branch (ours is first); requests carry one.
+    /// Branch of the second Via, or "".
     via_branch2: []const u8,
+    /// Full From header value.
     from: []const u8,
+    /// From tag, or "".
     from_tag: []const u8,
+    /// Full To header value.
     to: []const u8,
     to_tag: ?[]const u8,
     call_id: []const u8,
     cseq_num: u32,
     cseq_method: Method,
+    /// Full Contact header value.
     contact: ?[]const u8,
+    /// Expires header in seconds; null if absent or unparsable.
     expires: ?u32,
     content_type: ?[]const u8,
+    /// Null if absent or unparsable.
     max_forwards: ?u32,
+    /// Raw Authorization header value.
     authorization: ?[]const u8,
+    /// Everything after the header section, possibly empty.
     body: []const u8,
 };
 
-/// Parsed SIP response headers.
+/// A parsed SIP response. All slices borrow the parsed buffer.
 pub const Response = struct {
     status_code: u16,
+    /// May be empty.
     reason_phrase: []const u8,
+    /// Value of the first Via header line.
     via: []const u8,
+    /// Branch parameter of the top Via, or "".
     via_branch: []const u8,
-    /// Branch of the second Via, if present (the caller's, on responses
-    /// arriving at the PBX whose first Via is ours).
+    /// Branch of the second Via, or ""; the caller's when the top Via is ours.
     via_branch2: []const u8,
+    /// Full From header value.
     from: []const u8,
+    /// From tag, or "".
     from_tag: []const u8,
+    /// Full To header value.
     to: []const u8,
     to_tag: ?[]const u8,
     call_id: []const u8,
     cseq_num: u32,
     cseq_method: Method,
+    /// Full Contact header value.
     contact: ?[]const u8,
+    /// Everything after the header section, possibly empty.
     body: []const u8,
 };
 

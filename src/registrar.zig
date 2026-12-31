@@ -1,13 +1,12 @@
-//! User registration store with dual-key AOR lookup (username and username@domain).
+//! In-memory registration store: maps each AOR, and its domain-less
+//! "sip:user" alias, to the registered contact.
 
 const std = @import("std");
 
 const log = std.log.scoped(.registrar);
 
-/// Returns the username portion of an AOR, or null if it lacks a `sip:` prefix.
-/// Builds the "sip:{user}" dual-key lookup key: stack buffer fast path
-/// (usernames all fit), heap fallback past 256 bytes. Caller frees
-/// result iff owned. Null means OOM.
+/// Builds the "sip:{user}" alias key in `buf`, or on the heap if it does not
+/// fit; the caller frees `key` iff `owned`. Returns null on OOM.
 fn usernameKey(allocator: std.mem.Allocator, username: []const u8, buf: *[256]u8) ?struct { key: []const u8, owned: bool } {
     if (std.fmt.bufPrint(buf, "sip:{s}", .{username})) |key| {
         return .{ .key = key, .owned = false };
@@ -17,6 +16,8 @@ fn usernameKey(allocator: std.mem.Allocator, username: []const u8, buf: *[256]u8
     }
 }
 
+/// Returns the user part of a `sip:` AOR, borrowed from `aor`, or null if the
+/// prefix is missing.
 pub fn extractUsername(aor: []const u8) ?[]const u8 {
     const sip_prefix = "sip:";
     if (!std.mem.startsWith(u8, aor, sip_prefix)) {
@@ -30,19 +31,24 @@ pub fn extractUsername(aor: []const u8) ?[]const u8 {
     return after_sip[0..at_pos];
 }
 
+/// A registered contact binding.
 pub const Contact = struct {
     address: std.Io.net.IpAddress,
+    /// Expiry time (Unix seconds).
     expires_at: i64,
+    /// Call-ID of the REGISTER; owned by the registrar.
     call_id: []u8,
+    /// CSeq of the REGISTER.
     cseq: u32,
 };
 
-/// In-memory registration store keyed by AOR.
+/// In-memory registration store keyed by AOR; owns its keys and Call-IDs.
 pub const Registrar = struct {
     map: std.StringHashMap(Contact),
     allocator: std.mem.Allocator,
     io: std.Io,
 
+    /// Returns an empty registrar.
     pub fn init(allocator: std.mem.Allocator, io: std.Io) Registrar {
         return .{
             .map = std.StringHashMap(Contact).init(allocator),
@@ -51,6 +57,7 @@ pub const Registrar = struct {
         };
     }
 
+    /// Frees all entries.
     pub fn deinit(self: *Registrar) void {
         var it = self.map.iterator();
         while (it.next()) |entry| {
@@ -60,7 +67,9 @@ pub const Registrar = struct {
         self.map.deinit();
     }
 
-    /// Registers (or refreshes) a contact under the AOR and its username-only key.
+    /// Registers or refreshes a contact under the AOR and its alias key for
+    /// `expires` seconds. Returns error.DuplicateCallId if the AOR already has
+    /// this Call-ID with an equal or higher CSeq.
     pub fn register(
         self: *Registrar,
         aor: []const u8,
@@ -123,7 +132,8 @@ pub const Registrar = struct {
         }
     }
 
-    /// Looks up a contact by exact AOR, falling back to username-only match.
+    /// Looks up by exact AOR, then by alias, evicting an expired entry it hits.
+    /// The result's call_id is borrowed until the entry changes.
     pub fn lookup(self: *Registrar, aor: []const u8) ?Contact {
         const now = std.Io.Timestamp.now(self.io, std.Io.Clock.real).toSeconds();
         if (self.map.get(aor)) |entry| {
@@ -156,8 +166,7 @@ pub const Registrar = struct {
         return null;
     }
 
-    /// Reaps expired contacts without waiting for a lookup. Returns the
-    /// number of entries removed. Same frees as the lazy eviction paths.
+    /// Removes all expired entries and returns how many.
     pub fn sweepExpired(self: *Registrar) usize {
         const now = std.Io.Timestamp.now(self.io, std.Io.Clock.real).toSeconds();
         var removed: usize = 0;
@@ -167,7 +176,6 @@ pub const Registrar = struct {
                 const key = entry.key_ptr.*;
                 const call_id = entry.value_ptr.call_id;
                 _ = self.map.remove(key);
-
                 self.allocator.free(key);
                 self.allocator.free(call_id);
                 removed += 1;
@@ -177,6 +185,7 @@ pub const Registrar = struct {
         return removed;
     }
 
+    /// Removes the AOR and its alias key, if present.
     pub fn unregister(self: *Registrar, aor: []const u8) void {
         if (self.map.fetchRemove(aor)) |kv| {
             self.allocator.free(kv.key);
@@ -303,10 +312,9 @@ test "sweepExpired reaps without a lookup" {
     try registrar.register("sip:temp@pbx.local", addr, 1, "callid1", 1);
     try std.testing.expectEqual(@as(usize, 2), registrar.map.count());
 
-    // Second-granularity expiry needs a full 2s (mirrors the e2e test).
+    // Expiry has one-second granularity, so wait over 2s.
     std.Io.sleep(io, std.Io.Duration.fromMilliseconds(2100), .real) catch unreachable;
 
-    // Both the AOR and username-twin entries are reaped (no lookup needed).
     try std.testing.expectEqual(@as(usize, 2), registrar.sweepExpired());
     try std.testing.expectEqual(@as(usize, 0), registrar.map.count());
 }
@@ -315,9 +323,7 @@ test "absurd username falls back to heap key" {
     var registrar = Registrar.init(std.testing.allocator, std.testing.io);
     defer registrar.deinit();
 
-    // 300-char username: stack buffer (256) can't hold "sip:{user}".
-    // Lookup + unregister must still work (heap fallback), leak-free
-    // under the SafeAllocator suite.
+    // Longer than the 256-byte key buffer, forcing the heap fallback.
     var long_user: [300]u8 = undefined;
     @memset(&long_user, 'x');
     var aor_buf: [360]u8 = undefined;

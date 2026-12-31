@@ -25,23 +25,28 @@ pub fn timeoutMs(ms: i64) Io.Timeout {
 
 /// A bound UDP socket with receive/send helpers.
 pub const UdpSocket = struct {
+    /// Underlying bound socket.
     socket: net.Socket,
+    /// I/O implementation used for all socket calls.
     io: Io,
 
+    /// Binds IPv4 UDP on all interfaces; port 0 picks a free port.
+    /// Fails with SocketBindFailed.
     pub fn init(io: Io, port: u16) !UdpSocket {
         const addr = net.IpAddress{ .ip4 = net.Ip4Address.unspecified(port) };
         const socket = addr.bind(io, .{
             .mode = .dgram,
             .protocol = .udp,
         }) catch return error.SocketBindFailed;
-
         return .{ .socket = socket, .io = io };
     }
 
+    /// Closes the socket.
     pub fn deinit(self: *UdpSocket) void {
         self.socket.close(self.io);
     }
 
+    /// Blocks for one datagram; `data` borrows `buf`.
     pub fn recvFrom(self: *UdpSocket, buf: []u8) !struct { data: []u8, from: net.IpAddress } {
         const message = self.socket.receive(self.io, buf) catch |err| {
             return err;
@@ -49,11 +54,13 @@ pub const UdpSocket = struct {
         return .{ .data = message.data, .from = message.from };
     }
 
+    /// Like recvFrom, but fails with error.Timeout once `timeout` elapses.
     pub fn recvFromTimeout(self: *UdpSocket, buf: []u8, timeout: Io.Timeout) !struct { data: []u8, from: net.IpAddress } {
         const message = try self.socket.receiveTimeout(self.io, buf, timeout);
         return .{ .data = message.data, .from = message.from };
     }
 
+    /// Sends one datagram. Fails with PacketTooLarge or SendFailed.
     pub fn sendTo(self: *UdpSocket, buf: []const u8, to: net.IpAddress) !void {
         self.socket.send(self.io, &to, buf) catch |err| switch (err) {
             error.MessageOversize => return error.PacketTooLarge,
@@ -61,6 +68,7 @@ pub const UdpSocket = struct {
         };
     }
 
+    /// Sends to the IPv4 address of `ip` at `port`.
     pub fn sendToPort(self: *UdpSocket, buf: []const u8, ip: net.IpAddress, port: u16) !void {
         const addr = net.IpAddress{ .ip4 = net.Ip4Address{ .bytes = ip.ip4.bytes, .port = port } };
         try self.sendTo(buf, addr);

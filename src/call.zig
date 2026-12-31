@@ -7,52 +7,77 @@ const txn = @import("sip/transaction.zig");
 
 const log = std.log.scoped(.call);
 
-/// Lifecycle phases a SIP dialog moves through.
+/// Lifecycle phase of a SIP dialog.
 pub const CallState = enum {
+    /// INVITE received, no ringing yet.
     proceeding,
     ringing,
+    /// Callee sent a 2xx; the ACK is pending.
     answered,
+    /// The ACK arrived.
     established,
+    /// CANCEL sent, final response pending.
     canceling,
+    /// Over; kept until the BYE response or replacement.
     terminated,
 };
 
 /// Per-dialog context used to route ACK/BYE/CANCEL between caller and callee.
 pub const Call = struct {
+    /// Current lifecycle phase.
     state: CallState = .proceeding,
+    /// Source address of the caller's INVITE.
     caller_addr: std.Io.net.IpAddress,
+    /// Callee's registered contact address.
     callee_contact_addr: ?std.Io.net.IpAddress = null,
+    /// Address the callee's responses come from.
     callee_resp_addr: ?std.Io.net.IpAddress = null,
+    /// Via branch of the original forwarded INVITE; re-INVITEs do not replace it.
     invite_branch: ?[]const u8 = null,
-    /// Owned dupes of the original INVITE headers, for rendering a 408
-    /// after the receive buffer is reused. Null until an INVITE is forwarded.
+    /// Owned copy of the INVITE's Via, for a 408. Null until forwarded.
     caller_via: ?[]u8 = null,
+    /// Owned copy of the INVITE's From, for a 408.
     caller_from: ?[]u8 = null,
+    /// Owned copy of the INVITE's To, for a 408.
     caller_to: ?[]u8 = null,
+    /// CSeq number of the INVITE.
     invite_cseq: u32 = 0,
-    /// Re-INVITE leg headers, for rendering a 408 if the re-leg times out.
-    /// invite_branch stays the ORIGINAL leg (Timer-B identity); these track
-    /// the latest renegotiation attempt. Arena-owned, orphaned on supersede
-    /// (reclaimed at teardown — bounded, documented).
+    /// Via of the latest re-INVITE, for a 408. Arena-owned until teardown.
     reinvite_via: ?[]u8 = null,
+    /// From of the latest re-INVITE. Arena-owned.
     reinvite_from: ?[]u8 = null,
+    /// To of the latest re-INVITE. Arena-owned.
     reinvite_to: ?[]u8 = null,
-    /// CSeq of the last failed re-INVITE. The PBX ACKed the callee itself,
-    /// so the caller's ACK for it is not forwarded. 0 = none.
+    /// CSeq of the last failed re-INVITE, or 0. The PBX ACKed the callee itself,
+    /// so the caller's ACK for it is not forwarded.
     rejected_cseq: u32 = 0,
+
+    /// Reports whether `from` is the caller. In-dialog requests are
+    /// unauthenticated, so the source address identifies the sender.
+    pub fn isCaller(self: *const Call, from: std.Io.net.IpAddress) bool {
+        return addressEqual(from, self.caller_addr);
+    }
+
+    /// Caller, or the callee at its registered or responding address.
+    pub fn isParty(self: *const Call, from: std.Io.net.IpAddress) bool {
+        if (self.isCaller(from)) return true;
+        if (self.callee_contact_addr) |a| if (addressEqual(from, a)) return true;
+        if (self.callee_resp_addr) |a| if (addressEqual(from, a)) return true;
+        return false;
+    }
 };
 
-/// One dialog: call state plus its client transaction, sharing one arena
-/// lifetime. Teardown frees everything at once (see removeCall); there are
-/// no per-field frees to keep in sync.
+/// Call state plus its INVITE client transaction, sharing one arena lifetime.
 pub const Dialog = struct {
+    /// Routing and header state.
     call: Call,
+    /// INVITE client transaction, if one is running.
     invite_txn: ?txn.Transaction,
+    /// Owns the dialog's allocations; freed by removeCall.
     arena: *std.heap.ArenaAllocator,
 
-    /// Caches a final error response on the dialog transaction
-    /// (arena-owned). Missing transactions are a silent no-op, mirroring
-    /// storeResponse.
+    /// Copies a final error response into the arena and caches it on the
+    /// transaction. No-op without a transaction.
     pub fn storeInviteResponse(self: *Dialog, response: []const u8) !void {
         if (self.invite_txn) |*t| {
             t.response_buf = try self.arena.allocator().dupe(u8, response);
@@ -69,7 +94,7 @@ pub const Dialog = struct {
         }
     }
 
-    /// Advances a dialog transaction to completed (Timer D wait).
+    /// Moves the transaction to completed and arms Timer D. No-op without one.
     pub fn completeInviteTxn(self: *Dialog, now_ms: i64) void {
         if (self.invite_txn) |*t| {
             t.state = .completed;
@@ -78,13 +103,12 @@ pub const Dialog = struct {
     }
 };
 
-/// Concurrent dialog cap (see TransactionLayer.max_transactions for the
-/// server-cache twin). Bounds memory under INVITE floods. Tunable.
+/// Concurrent dialog cap; bounds memory under INVITE floods.
 pub const max_dialogs: usize = 512;
 
-/// Returns the dialog for call_id, creating it (or replacing a stale
-/// terminated one left awaiting its BYE response). Creation past the cap
-/// fails instead of growing unboundedly.
+/// Returns the dialog for `call_id`, creating it from `default` if missing or
+/// terminated. The map key is an owned copy; the pointer is invalidated by
+/// later map insertions.
 pub fn ensureDialog(
     calls: *std.StringHashMap(Dialog),
     allocator: std.mem.Allocator,
@@ -100,8 +124,6 @@ pub fn ensureDialog(
     }
 
     const gop = try calls.getOrPut(call_id);
-    // Reachable only on miss (hit returns above; eviction removes first),
-    // but overwriting blindly would leak the arena on any logic slip.
     if (gop.found_existing) return gop.value_ptr;
 
     errdefer _ = calls.remove(call_id);
@@ -116,6 +138,7 @@ pub fn ensureDialog(
     return gop.value_ptr;
 }
 
+/// Removes the dialog and frees its arena and key. No-op if absent.
 pub fn removeCall(
     calls: *std.StringHashMap(Dialog),
     allocator: std.mem.Allocator,
@@ -128,9 +151,8 @@ pub fn removeCall(
     }
 }
 
-/// Earliest pending dialog-transaction timeout (ms); Timer D default.
-/// Considers both retransmit fires and Timer B lapses (see nextTimeout).
-/// Pure scan for the run loop to min() against the server layer.
+/// Returns milliseconds until the next retransmit or Timer B expiry across
+/// dialogs, clamped to [0, Timer D].
 pub fn nextDialogTimeout(dialogs: *std.StringHashMap(Dialog), now_ms: i64) i64 {
     var min_timeout: i64 = txn.timer_d_ms;
     var it = dialogs.iterator();
@@ -149,6 +171,7 @@ pub fn nextDialogTimeout(dialogs: *std.StringHashMap(Dialog), now_ms: i64) i64 {
     return min_timeout;
 }
 
+/// Reports whether two addresses have the same IP and port.
 pub fn addressEqual(a: std.Io.net.IpAddress, b: std.Io.net.IpAddress) bool {
     return std.Io.net.IpAddress.eql(&a, &b);
 }
@@ -274,17 +297,14 @@ test "dialog invite transaction store and complete" {
     const caller_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address{ .bytes = .{ 192, 168, 1, 100 }, .port = 5060 } };
     const dlg = try ensureDialog(&calls, allocator, "call-id-123", Call{ .caller_addr = caller_addr });
 
-    // Missing transactions are silent no-ops.
     try dlg.storeInviteResponse("SIP/2.0 200 OK\r\n\r\n");
     dlg.completeInviteTxn(1000);
     try std.testing.expect(dlg.invite_txn == null);
 
-    // With a transaction: cache + Timer D arming.
     const t = try txn.makeTransaction(allocator, 1000, "z9hG4bKx", .INVITE, .invite, "INVITE x\r\n\r\n", caller_addr);
     dlg.invite_txn = t;
     try dlg.storeInviteResponse("SIP/2.0 486 Busy\r\n\r\n");
     try std.testing.expectEqualStrings("SIP/2.0 486 Busy\r\n\r\n", dlg.invite_txn.?.response_buf.?);
-    // (Response buffer is arena-owned; the copy above borrows it.)
     dlg.completeInviteTxn(1000);
     try std.testing.expect(dlg.invite_txn.?.state == .completed);
     try std.testing.expectEqual(@as(i64, 1000 + txn.timer_d_ms), dlg.invite_txn.?.next_fire_at_ms);
@@ -306,7 +326,6 @@ test "nextDialogTimeout defaults and overdue" {
     dlg.invite_txn.?.next_fire_at_ms = 0;
     try std.testing.expectEqual(@as(i64, 0), nextDialogTimeout(&calls, 5000));
 
-    // Terminated entries don't constrain the deadline.
     dlg.invite_txn.?.state = .terminated;
     try std.testing.expectEqual(@as(i64, txn.timer_d_ms), nextDialogTimeout(&calls, 5000));
 }
@@ -323,7 +342,7 @@ test "ensureDialog keys by content, not pointer" {
 
     _ = try ensureDialog(&calls, allocator, "call-id-123", Call{ .caller_addr = caller_addr });
 
-    const different_ptr = "call-id-123"; // different pointer, same content
+    const different_ptr = "call-id-123";
     const again = try ensureDialog(&calls, allocator, different_ptr, Call{ .caller_addr = caller_addr });
     try std.testing.expectEqual(@as(usize, 1), calls.count());
     try testing.expect(again.call.caller_addr.ip4.port == 5060);

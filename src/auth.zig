@@ -1,15 +1,5 @@
-//! SIP Digest authentication (RFC 3261, RFC 7616 qop=auth).
-//!
-//! The PBX challenges REGISTER requests with 401 + WWW-Authenticate and
-//! verifies the Authorization header against an in-memory user table.
-//! All hashing is streaming (zero-alloc); response comparison is
-//! constant-time over the hex digests.
-//!
-//! Security model: MD5 is mandated by the ecosystem.
-//! Real protection comes from elsewhere: the server stores HA1 verifier
-//! hashes, nonces are single-use with a short TTL,
-//! qop binds responses to client nonces, and mismatches reveal nothing
-//! about which credential was wrong (no user enumeration).
+//! SIP Digest authentication (MD5, optional qop=auth): issues nonces, renders
+//! challenges and verifies Authorization headers against an in-memory user table.
 
 const std = @import("std");
 
@@ -17,13 +7,16 @@ const msg = @import("sip/message.zig");
 
 const log = std.log.scoped(.auth);
 
+/// Digest realm, also hashed into every HA1.
 pub const realm = "pbx";
+/// Lifetime of an issued nonce, in seconds.
 pub const nonce_ttl_secs: i64 = 30;
+/// Random bytes per nonce, before hex encoding.
 pub const nonce_bytes = 16;
-// Bounds unauthenticated table growth (bare REGISTER floods). Victims of
-// an arbitrary eviction simply get a fresh 401 to retry with. Tunable.
+/// Cap on outstanding nonces; bounds growth from unauthenticated requests.
 pub const max_nonces: usize = 1024;
 
+/// Reasons a request fails authentication.
 pub const AuthError = error{
     MissingCredentials,
     UnknownUser,
@@ -32,24 +25,27 @@ pub const AuthError = error{
     BadResponse,
 };
 
-/// Parsed Authorization header. All slices borrow the header value.
-/// qop/nc/cnonce are "" when the client answers without quality of
-/// protection (RFC 2069 style, still accepted).
+/// Parsed Digest Authorization header. All slices borrow the header value;
+/// absent parameters are "".
 pub const Credentials = struct {
     username: []const u8,
     realm: []const u8,
     nonce: []const u8,
+    /// Digest URI, hashed into HA2.
     uri: []const u8,
+    /// Client's hex MD5 digest.
     response: []const u8,
+    /// Quality of protection; "" for a legacy response without it.
     qop: []const u8,
+    /// Nonce count, sent with qop.
     nc: []const u8,
+    /// Client nonce, sent with qop.
     cnonce: []const u8,
 };
 
-/// Parses `Digest username="..", realm="..", nonce="..", uri="..",
-/// response=".."` in any order. Values may be quoted or bare.
-/// Commas inside quoted values are not supported (our nonces, realm, and
-/// usernames never contain them).
+/// Parses a `Digest` header with quoted or bare parameters in any order.
+/// Commas inside quoted values are not supported. Returns
+/// error.MissingCredentials if not Digest or username, nonce or response is absent.
 pub fn parseAuthorization(raw: []const u8) !Credentials {
     var creds = Credentials{
         .username = "",
@@ -100,7 +96,7 @@ pub fn parseAuthorization(raw: []const u8) !Credentials {
     return creds;
 }
 
-/// MD5 hex (lowercase) of the given parts, streamed without allocation.
+/// Returns the lowercase MD5 hex of the concatenated parts.
 fn md5Hex(parts: []const []const u8) [32]u8 {
     var hasher = std.crypto.hash.Md5.init(.{});
     for (parts) |part| hasher.update(part);
@@ -109,8 +105,8 @@ fn md5Hex(parts: []const []const u8) [32]u8 {
     return std.fmt.bytesToHex(digest, .lower);
 }
 
-/// Renders a client Authorization header value for the given credentials.
-/// Used by tests acting as the client; sipp does this itself over the wire.
+/// Renders a client Authorization value without qop, for tests.
+/// Caller owns the result.
 pub fn clientResponse(
     allocator: std.mem.Allocator,
     username: []const u8,
@@ -128,8 +124,8 @@ pub fn clientResponse(
     );
 }
 
-/// Renders a client Authorization header value with qop=auth.
-/// Used by tests acting as a qop-capable client.
+/// Renders a client Authorization value with qop=auth, for tests.
+/// Caller owns the result.
 pub fn clientResponseQop(
     allocator: std.mem.Allocator,
     username: []const u8,
@@ -149,8 +145,8 @@ pub fn clientResponseQop(
     );
 }
 
-/// Renders a WWW-Authenticate challenge header value into the caller's
-/// buffer (bounded: realm is const, nonce 32 hex; 192 bytes always fits).
+/// Renders a WWW-Authenticate value into `buf` and returns the written slice.
+/// 192 bytes fit any issued nonce; error.WriteFailed if `buf` is too small.
 pub fn challenge(buf: []u8, nonce: []const u8, stale: bool) ![]u8 {
     var w = std.Io.Writer.fixed(buf);
     if (stale) {
@@ -167,15 +163,16 @@ pub fn challenge(buf: []u8, nonce: []const u8, stale: bool) ![]u8 {
     return w.buffered();
 }
 
+/// Nonce and user tables; owns all their keys.
 pub const Auth = struct {
+    /// Outstanding nonce -> expiry (Unix seconds).
     nonces: std.StringHashMap(i64),
-    /// username -> HA1 verifier hash (hex). Passwords never rest in memory:
-    /// verification needs only HA1, so a server breach yields verifiers,
-    /// not credentials.
+    /// Username -> hex HA1; passwords are not stored.
     users: std.StringHashMap([32]u8),
     allocator: std.mem.Allocator,
     io: std.Io,
 
+    /// Returns an empty store.
     pub fn init(allocator: std.mem.Allocator, io: std.Io) Auth {
         return .{
             .nonces = std.StringHashMap(i64).init(allocator),
@@ -185,6 +182,7 @@ pub const Auth = struct {
         };
     }
 
+    /// Frees both tables and their keys.
     pub fn deinit(self: *Auth) void {
         var nit = self.nonces.iterator();
         while (nit.next()) |entry| {
@@ -199,6 +197,7 @@ pub const Auth = struct {
         self.users.deinit();
     }
 
+    /// Adds a user or replaces their password, storing only the HA1.
     pub fn addUser(self: *Auth, username: []const u8, password: []const u8) !void {
         const ha1 = md5Hex(&.{ username, ":", realm, ":", password });
         const gop = try self.users.getOrPut(username);
@@ -212,18 +211,16 @@ pub const Auth = struct {
         }
     }
 
-    /// Loads `user:password` lines (`#` comments and blanks skipped) and
-    /// seeds verifiers via addUser — passwords are never retained, so the
-    /// HA1-only invariant holds for file-loaded users too. Malformed lines
-    /// are warn-skipped, never fatal. Returns users loaded. An unreadable
-    /// file propagates to the caller (main falls back to seeds).
+    /// Loads a users file of at most 64 KiB (see loadUsersData). Returns the
+    /// number of lines loaded; read errors propagate.
     pub fn loadUsersFile(self: *Auth, path: []const u8) !usize {
         const data = try std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(65536));
         defer self.allocator.free(data);
         return self.loadUsersData(path, data);
     }
 
-    /// Parses users-file content (split for unit tests; see loadUsersFile).
+    /// Adds users from `user:password` lines, skipping blanks and `#` comments
+    /// and logging malformed lines. `path` is only used in logs.
     pub fn loadUsersData(self: *Auth, path: []const u8, data: []const u8) !usize {
         var loaded: usize = 0;
         var lines = std.mem.splitScalar(u8, data, '\n');
@@ -249,21 +246,20 @@ pub const Auth = struct {
         return loaded;
     }
 
+    /// Returns the current Unix time in seconds.
     fn nowSecs(self: *Auth) i64 {
         return std.Io.Timestamp.now(self.io, std.Io.Clock.real).toSeconds();
     }
 
-    /// Issues a fresh nonce (returned by value; the table keeps its own
-    /// copy) and drops expired ones.
+    /// Issues a hex nonce (the table keeps its own copy), dropping expired ones
+    /// and evicting arbitrary entries at max_nonces.
     pub fn issueNonce(self: *Auth) ![32]u8 {
         const now = self.nowSecs();
-        // Sweep expired nonces; the table stays tiny.
         var it = self.nonces.iterator();
         while (it.next()) |entry| {
             if (entry.value_ptr.* <= now) {
                 const expired = entry.key_ptr.*;
                 _ = self.nonces.remove(expired);
-
                 self.allocator.free(expired);
                 it = self.nonces.iterator();
             }
@@ -271,9 +267,7 @@ pub const Auth = struct {
 
         var raw: [nonce_bytes]u8 = undefined;
         std.Io.random(self.io, &raw);
-        // Hard cap: evict arbitrary entries past it *before* inserting, so
-        // the fresh nonce always survives. A victim's in-flight handshake
-        // just gets a fresh 401 to retry with (self-healing).
+        // Evict before inserting so the fresh nonce always survives.
         while (self.nonces.count() >= max_nonces) {
             var vit = self.nonces.iterator();
             const victim = vit.next() orelse break;
@@ -289,11 +283,9 @@ pub const Auth = struct {
         return hex;
     }
 
-    /// Verifies a request's Authorization header. Returns the username
-    /// (borrowed) for logging. Unknown users get a plain mismatch error
-    /// on purpose: no user enumeration. A present qop must be "auth"
-    /// (the only mode we offer) with nc and cnonce; absent qop falls
-    /// back to the legacy response shape.
+    /// Verifies the request's Authorization header and consumes the nonce on
+    /// success. Returns the username, borrowed from the request; fails with an
+    /// AuthError. A qop, if present, must be "auth" with nc and cnonce.
     pub fn verifyRequest(self: *Auth, req: msg.Request) ![]const u8 {
         const raw = req.authorization orelse return error.MissingCredentials;
         const creds = try parseAuthorization(raw);
@@ -322,8 +314,7 @@ pub const Auth = struct {
         if (!std.crypto.timing_safe.eql([32]u8, expected, provided)) {
             return error.BadResponse;
         }
-        // Single-use nonces: consume on success so captures cannot replay.
-        // The client's next request takes a fresh 401 transparently.
+        // Single-use: consuming the nonce prevents replay.
         if (self.nonces.fetchRemove(creds.nonce)) |kv| {
             self.allocator.free(kv.key);
         }
@@ -332,7 +323,7 @@ pub const Auth = struct {
 };
 
 test "RFC 2617 digest known-answer vector" {
-    // RFC 2617 §3.5: Mufasa/Circle Of Life.
+    // Example vector from RFC 2617.
     const ha1 = md5Hex(&.{ "Mufasa", ":", "testrealm@host.com", ":", "Circle Of Life" });
     try std.testing.expectEqualStrings("939e7578ed9e3c518a452acee763bce9", ha1[0..]);
 
@@ -365,6 +356,7 @@ test "parseAuthorization rejects non-digest and incomplete headers" {
     try std.testing.expectError(error.MissingCredentials, parseAuthorization("Digest username=\"alice\""));
 }
 
+/// Builds a minimal REGISTER request carrying `auth_header`.
 fn authTestRequest(auth_header: ?[]const u8) msg.Request {
     return .{
         .method = .REGISTER,
@@ -418,7 +410,6 @@ test "verifyRequest rejects tampered and unknown credentials" {
 
     const nonce = try auth.issueNonce();
 
-    // Wrong password.
     const wrong = try clientResponse(
         std.testing.allocator,
         "alice",
@@ -430,7 +421,6 @@ test "verifyRequest rejects tampered and unknown credentials" {
     defer std.testing.allocator.free(wrong);
     try std.testing.expectError(error.BadResponse, auth.verifyRequest(authTestRequest(wrong)));
 
-    // Unknown user.
     const ghost = try clientResponse(
         std.testing.allocator,
         "ghost",
@@ -442,7 +432,6 @@ test "verifyRequest rejects tampered and unknown credentials" {
     defer std.testing.allocator.free(ghost);
     try std.testing.expectError(error.UnknownUser, auth.verifyRequest(authTestRequest(ghost)));
 
-    // Unknown nonce.
     const bad_nonce = try clientResponse(
         std.testing.allocator,
         "alice",
@@ -454,7 +443,6 @@ test "verifyRequest rejects tampered and unknown credentials" {
     defer std.testing.allocator.free(bad_nonce);
     try std.testing.expectError(error.UnknownNonce, auth.verifyRequest(authTestRequest(bad_nonce)));
 
-    // Missing header entirely.
     try std.testing.expectError(error.MissingCredentials, auth.verifyRequest(authTestRequest(null)));
 }
 
@@ -466,7 +454,6 @@ test "verifyRequest reports stale nonces" {
 
     const nonce = try auth.issueNonce();
 
-    // Backdate the nonce past its TTL without sleeping.
     const entry = auth.nonces.getPtr(nonce[0..]).?;
     entry.* = auth.nowSecs() - nonce_ttl_secs - 1;
 
@@ -480,7 +467,6 @@ test "verifyRequest reports stale nonces" {
     );
     defer std.testing.allocator.free(header);
     try std.testing.expectError(error.StaleNonce, auth.verifyRequest(authTestRequest(header)));
-    // Stale nonces are evicted on sight.
     try std.testing.expect(auth.nonces.get(nonce[0..]) == null);
 }
 
@@ -503,7 +489,6 @@ test "addUser stores HA1 verifiers, never passwords" {
 
     try auth.addUser("alice", "alicepass");
     const stored = auth.users.get("alice").?;
-    // 16 raw bytes would fit a password; 32 hex chars can only be HA1.
     try std.testing.expect(stored.len == 32);
     try std.testing.expect(!std.mem.eql(u8, stored[0..], "alicepass"));
     const expected_ha1 = md5Hex(&.{ "alice", ":", realm, ":", "alicepass" });
@@ -531,7 +516,6 @@ test "verifyRequest round-trips a qop response" {
 
     const username = try auth.verifyRequest(authTestRequest(header));
     try std.testing.expectEqualStrings("alice", username);
-    // Single-use: the nonce is consumed, replay fails closed.
     try std.testing.expectError(error.UnknownNonce, auth.verifyRequest(authTestRequest(header)));
 }
 
@@ -554,17 +538,14 @@ test "verifyRequest rejects qop tampering" {
     );
     defer std.testing.allocator.free(good);
 
-    // Wrong nc.
     const tampered_nc = try std.mem.replaceOwned(u8, std.testing.allocator, good, "nc=00000001", "nc=00000002");
     defer std.testing.allocator.free(tampered_nc);
     try std.testing.expectError(error.BadResponse, auth.verifyRequest(authTestRequest(tampered_nc)));
 
-    // Unknown qop mode.
     const tampered_qop = try std.mem.replaceOwned(u8, std.testing.allocator, good, "qop=auth", "qop=auth-int");
     defer std.testing.allocator.free(tampered_qop);
     try std.testing.expectError(error.BadResponse, auth.verifyRequest(authTestRequest(tampered_qop)));
 
-    // qop claimed but cnonce stripped.
     const stripped = try std.mem.replaceOwned(u8, std.testing.allocator, good, ", cnonce=\"abcdef0123456789\"", "");
     defer std.testing.allocator.free(stripped);
     try std.testing.expectError(error.BadResponse, auth.verifyRequest(authTestRequest(stripped)));
@@ -583,7 +564,7 @@ test "loadUsersData parses, skips junk, never retains passwords" {
         ":empty-user\n" ++
         "empty-pass:\n" ++
         "alice:newpass\n");
-    // 3 good lines (alice twice — reload overwrites), 3 malformed skipped.
+    // The repeated alice line counts as loaded and overwrites the first.
     try std.testing.expectEqual(@as(usize, 3), loaded);
     try std.testing.expectEqual(md5Hex(&.{ "alice", ":", realm, ":", "newpass" }), auth.users.get("alice").?);
     try std.testing.expectEqual(md5Hex(&.{ "bob", ":", realm, ":", "bobpass" }), auth.users.get("bob").?);
@@ -603,6 +584,5 @@ test "loadUsersFile round-trips through the filesystem" {
     try std.testing.expectEqual(@as(usize, 1), loaded);
     try std.testing.expectEqual(md5Hex(&.{ "carol", ":", realm, ":", "carolpass" }), auth.users.get("carol").?);
 
-    // Missing file surfaces cleanly (main falls back to seeds on this).
     try std.testing.expectError(error.FileNotFound, auth.loadUsersFile("no-such-users-file"));
 }

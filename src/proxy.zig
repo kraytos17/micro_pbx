@@ -1,4 +1,5 @@
 //! SIP request/response handling and message building for proxying.
+//! The PBX prepends its own Via on forwarded requests and strips it from responses.
 
 const std = @import("std");
 
@@ -11,9 +12,8 @@ const transport = @import("transport.zig");
 
 const log = std.log.scoped(.proxy);
 
-/// Handles a MESSAGE request: answers 200 and forwards it if the destination
-/// is registered. The callee's response is dropped by the caller of this, so
-/// the 200 means "accepted", not "delivered".
+/// Answers a MESSAGE with 200 and forwards it to the registered destination,
+/// or replies 404/483. The 200 means "accepted", not "delivered".
 pub fn handleMessage(
     req: msg.Request,
     from_addr: std.Io.net.IpAddress,
@@ -27,15 +27,17 @@ pub fn handleMessage(
     if ((req.max_forwards orelse 70) == 0) {
         return sendResponse(socket, from_addr, resp_buf, 483, "Too Many Hops", req);
     }
+
     const contact = registrar.lookup(extractUri(req.request_uri)) orelse
         return sendResponse(socket, from_addr, resp_buf, 404, "Not Found", req);
+
     // Build before answering: a message too big to forward must not get a 200.
     const forwarded = try buildForwardedRequest(req, pbx_addr, branch, fwd_buf);
     try sendResponse(socket, from_addr, resp_buf, 200, "OK", req);
     try socket.sendTo(forwarded, contact.address);
 }
 
-/// Handles an OPTIONS request, responding 200 or 404 based on registration.
+/// Answers OPTIONS with 200 if the target is registered, else 404.
 pub fn handleOptions(
     req: msg.Request,
     from_addr: std.Io.net.IpAddress,
@@ -50,6 +52,7 @@ pub fn handleOptions(
     }
 }
 
+/// Forwards an ACK to the registered contact, falling back to `dest_addr`.
 pub fn handleAck(
     req: msg.Request,
     dest_addr: std.Io.net.IpAddress,
@@ -66,6 +69,7 @@ pub fn handleAck(
     try socket.sendTo(forwarded, actual_dest);
 }
 
+/// Forwards a BYE to the registered contact, falling back to `dest_addr`.
 pub fn handleBye(
     req: msg.Request,
     dest_addr: std.Io.net.IpAddress,
@@ -82,6 +86,8 @@ pub fn handleBye(
     try socket.sendTo(forwarded, actual_dest);
 }
 
+/// Answers the caller's CANCEL with 200 and sends a CANCEL to the callee
+/// on the INVITE's branch.
 pub fn handleCancel(
     req: msg.Request,
     caller_addr: std.Io.net.IpAddress,
@@ -97,6 +103,8 @@ pub fn handleCancel(
     try socket.sendTo(forwarded, callee_addr);
 }
 
+/// Copies `raw` into `out` without the top Via value and returns that slice of `out`.
+/// `out` must hold at least `raw.len` bytes.
 fn stripTopVia(raw: []const u8, out: []u8) []u8 {
     const via_start = std.mem.find(u8, raw, "Via: ") orelse {
         @memcpy(out[0..raw.len], raw);
@@ -107,9 +115,7 @@ fn stripTopVia(raw: []const u8, out: []u8) []u8 {
         return out[0..raw.len];
     };
 
-    // A Via line may fold several values ("Via: A, B", RFC 3261).
-    // Folded: drop only the first value, keeping the "Via: " prefix.
-    // Single: drop the whole line (original behavior).
+    // A Via line may fold several values ("Via: A, B"); only the first is ours.
     const prefix_end = via_start + "Via: ".len;
     var keep_end = via_start;
     var drop_end = line_end + 2;
@@ -127,11 +133,12 @@ fn stripTopVia(raw: []const u8, out: []u8) []u8 {
     return out[0 .. raw.len - (drop_end - keep_end)];
 }
 
-/// Print into a fixed-buffer writer, mapping overflow to BufferTooSmall.
+/// Prints into a fixed-buffer writer, mapping overflow to BufferTooSmall.
 fn emit(w: *std.Io.Writer, comptime format: []const u8, args: anytype) error{BufferTooSmall}!void {
     w.print(format, args) catch return error.BufferTooSmall;
 }
 
+/// Renders a CANCEL for `req` using the INVITE's branch. The result is a slice of `buf`.
 pub fn buildCancelRequest(
     req: msg.Request,
     pbx_addr: std.Io.net.IpAddress,
@@ -150,6 +157,9 @@ pub fn buildCancelRequest(
     return w.buffered();
 }
 
+/// Relays a response to the caller minus the top Via. `buf` holds the raw response.
+/// For a 2xx INVITE with SDP and a media session, records the callee's media
+/// and rewrites the SDP to point at the relay.
 pub fn handleResponse(
     resp: msg.Response,
     caller_addr: std.Io.net.IpAddress,
@@ -165,7 +175,6 @@ pub fn handleResponse(
             if (resp.body.len > 0) {
                 const callee_sdp = try sdp.parseSdp(resp.body);
                 rtp_sessions.setCallee(resp.call_id, callee_addr, callee_sdp.port, callee_sdp.payload_type);
-
                 const rewritten_sdp = try sdp.rewriteSdp(resp.body, "127.0.0.1", session.relay_caller_port, allocator);
                 defer allocator.free(rewritten_sdp);
 
@@ -180,7 +189,8 @@ pub fn handleResponse(
     try socket.sendTo(stripped, caller_addr);
 }
 
-/// Forwards an INVITE to the given contact and returns the generated branch.
+/// Answers 100 and forwards the INVITE to `contact`. The returned `branch`
+/// borrows `branch_buf` and `forwarded` borrows `fwd_buf`.
 pub fn handleInvite(
     req: msg.Request,
     from_addr: std.Io.net.IpAddress,
@@ -193,15 +203,14 @@ pub fn handleInvite(
     io: std.Io,
 ) !struct { branch: []u8, forwarded: []u8 } {
     try sendResponse(socket, from_addr, resp_buf, 100, "Trying", req);
-    // Caller-owned buffer: the returned branch borrows it, so all uses
-    // (arena dupes below) must complete before the caller returns.
     const branch = generateBranch(branch_buf, io);
     const forwarded = try buildForwardedRequest(req, pbx_addr, branch, fwd_buf);
     try socket.sendTo(forwarded, contact.address);
     return .{ .branch = branch, .forwarded = forwarded };
 }
 
-/// Registers (or unregisters) the sender using the To header as the AOR.
+/// Authenticates a REGISTER, then binds or unbinds the To AOR to the sender.
+/// Auth failures are answered with 401 and another user's AOR with 403.
 pub fn handleRegister(
     req: msg.Request,
     from_addr: std.Io.net.IpAddress,
@@ -211,8 +220,6 @@ pub fn handleRegister(
     resp_buf: []u8,
 ) !void {
     const username = authenticator.verifyRequest(req) catch |err| {
-        // Authentication failures are answers, not errors: challenge the
-        // client (stale nonces say so explicitly per RFC 3261).
         const stale = err == error.StaleNonce;
         if (stale) log.info("stale nonce for {s}, re-challenging", .{req.request_uri});
         return try sendUnauthorized(socket, from_addr, authenticator, resp_buf, req, stale);
@@ -220,6 +227,12 @@ pub fn handleRegister(
 
     log.debug("REGISTER {s} authenticated as {s}", .{ req.request_uri, username });
     const aor = extractUri(req.to);
+    // A user may only bind or unbind their own address.
+    const owner = reg.extractUsername(aor) orelse "";
+    if (!std.mem.eql(u8, owner, username)) {
+        log.warn("REGISTER {s} refused for user {s}", .{ aor, username });
+        return try sendResponse(socket, from_addr, resp_buf, 403, "Forbidden", req);
+    }
     if (req.expires) |exp| {
         if (exp == 0) {
             registrar.unregister(aor);
@@ -229,15 +242,15 @@ pub fn handleRegister(
 
     const expires = req.expires orelse 3600;
     registrar.register(aor, from_addr, expires, req.call_id, req.cseq_num) catch |err| switch (err) {
-        // A stale or duplicated REGISTER retransmission is not an error: reply
-        // 200 OK per RFC 3261
+        // A stale or retransmitted REGISTER still gets 200 OK.
         error.DuplicateCallId => {},
         else => return err,
     };
     return try sendResponse(socket, from_addr, resp_buf, 200, "OK", req);
 }
 
-/// Extracts the URI from a header value, stripping surrounding angle brackets.
+/// Returns the URI inside angle brackets, or the whole header if there are none.
+/// The result borrows `header`.
 pub fn extractUri(header: []const u8) []const u8 {
     if (std.mem.find(u8, header, "<")) |start| {
         const end = std.mem.find(u8, header[start..], ">") orelse return header;
@@ -246,6 +259,7 @@ pub fn extractUri(header: []const u8) []const u8 {
     return header;
 }
 
+/// Renders a bodiless response echoing `req`'s headers. The result is a slice of `buf`.
 pub fn buildResponse(
     buf: []u8,
     status: u16,
@@ -255,8 +269,7 @@ pub fn buildResponse(
 ) ![]u8 {
     var w = std.Io.Writer.fixed(buf);
     try emit(&w, "SIP/2.0 {d} {s}\r\n", .{ status, reason });
-    // A generated response echoes the top Via unchanged (RFC 3261);
-    // appending a branch would corrupt transaction matching downstream.
+    // Echo the Via unchanged: adding a branch breaks transaction matching.
     try emit(&w, "Via: {s}\r\n", .{req.via});
     try emit(&w, "From: {s}\r\n", .{req.from});
     try emit(&w, "To: {s}\r\n", .{req.to});
@@ -273,8 +286,7 @@ pub fn buildResponse(
     return w.buffered();
 }
 
-/// Renders a 408 Request Timeout for a timed-out outbound INVITE.
-/// All header values must outlive the call; typically owned dupes.
+/// Renders a 408 for a timed-out INVITE. The result is a slice of `buf`.
 pub fn buildTimeoutResponse(
     buf: []u8,
     call_id: []const u8,
@@ -294,6 +306,7 @@ pub fn buildTimeoutResponse(
     return w.buffered();
 }
 
+/// Renders a bodiless response into `buf` and sends it to `to`.
 pub fn sendResponse(
     socket: *transport.UdpSocket,
     to: std.Io.net.IpAddress,
@@ -304,7 +317,6 @@ pub fn sendResponse(
 ) !void {
     var w = std.Io.Writer.fixed(buf);
     try emit(&w, "SIP/2.0 {d} {s}\r\n", .{ status, reason });
-    // Echo the top Via unchanged; see buildResponse.
     try emit(&w, "Via: {s}\r\n", .{req.via});
     try emit(&w, "From: {s}\r\n", .{req.from});
     try emit(&w, "To: {s}\r\n", .{req.to});
@@ -318,8 +330,7 @@ pub fn sendResponse(
     try socket.sendTo(w.buffered(), to);
 }
 
-/// Answers 401 with a fresh nonce challenge. Shared by REGISTER and
-/// INVITE authentication (both challenge-first; see onInvite).
+/// Sends a 401 with a fresh nonce challenge; `stale` marks an expired nonce.
 pub fn sendUnauthorized(
     socket: *transport.UdpSocket,
     to: std.Io.net.IpAddress,
@@ -335,10 +346,7 @@ pub fn sendUnauthorized(
     try socket.sendTo(response, to);
 }
 
-/// Generates a random RFC 3261-style branch identifier.
-/// Mints a Via branch into the caller's 32-byte buffer (no allocation:
-/// "z9hG4bK" + 16 hex = 24 bytes, always fits). All call sites hold the
-/// branch for the call duration only.
+/// Writes a random Via branch into `buf` and returns that slice of it.
 pub fn generateBranch(buf: *[32]u8, io: std.Io) []u8 {
     var rand: [8]u8 = undefined;
     std.Io.random(io, &rand);
@@ -346,9 +354,8 @@ pub fn generateBranch(buf: *[32]u8, io: std.Io) []u8 {
     return std.fmt.bufPrint(buf, "z9hG4bK{x}", .{suffix}) catch unreachable;
 }
 
-/// Builds the forwarded request (Via prepended, Max-Forwards decremented).
-/// Public for the re-INVITE path, which forwards without the 100 that
-/// handleInvite sends.
+/// Renders `req` with the PBX Via prepended and Max-Forwards decremented.
+/// Returns a slice of `buf`; fails with MaxForwardsExceeded at zero hops.
 pub fn buildForwardedRequest(
     req: msg.Request,
     pbx_addr: std.Io.net.IpAddress,
@@ -357,7 +364,6 @@ pub fn buildForwardedRequest(
 ) ![]u8 {
     var w = std.Io.Writer.fixed(buf);
     try emit(&w, "{s} {s} SIP/2.0\r\n", .{ req.method.toSlice(), req.request_uri });
-
     const via_proto = "SIP/2.0/UDP";
     try emit(&w, "Via: {s} {d}.{d}.{d}.{d}:{d};branch={s}\r\n", .{ via_proto, pbx_addr.ip4.bytes[0], pbx_addr.ip4.bytes[1], pbx_addr.ip4.bytes[2], pbx_addr.ip4.bytes[3], pbx_addr.ip4.port, branch });
 
@@ -385,14 +391,13 @@ pub fn buildForwardedRequest(
     return w.buffered();
 }
 
-/// Relays a response with a replaced SDP body: every header the callee sent
-/// survives except our top Via and Content-Length.
+/// Rebuilds `raw` with `sdp_body`, dropping the top Via and recomputing
+/// Content-Length. Returns a slice of `buf`.
 fn buildResponseWithSdp(raw: []const u8, sdp_body: []const u8, buf: []u8) ![]u8 {
     // Stripping only shrinks, and raw is bounded by the receive buffer.
     var stripped_buf: [4096]u8 = undefined;
     const stripped = stripTopVia(raw, &stripped_buf);
     const head_end = std.mem.find(u8, stripped, "\r\n\r\n") orelse return error.MalformedResponse;
-
     var w = std.Io.Writer.fixed(buf);
     var lines = std.mem.splitSequence(u8, stripped[0..head_end], "\r\n");
     while (lines.next()) |line| {
@@ -402,14 +407,14 @@ fn buildResponseWithSdp(raw: []const u8, sdp_body: []const u8, buf: []u8) ![]u8 
         }
         try emit(&w, "{s}\r\n", .{line});
     }
+
     try emit(&w, "Content-Length: {d}\r\n\r\n", .{sdp_body.len});
     w.writeAll(sdp_body) catch return error.BufferTooSmall;
     return w.buffered();
 }
 
-/// ACK for a non-2xx INVITE final (RFC 3261 17.1.1.3). The PBX is the client
-/// of that leg, so it acknowledges hop by hop, reusing the branch from the
-/// response's top Via. Needs no dialog, so retransmitted finals are ACKed too.
+/// Renders the hop-by-hop ACK for a non-2xx INVITE final, reusing the top Via
+/// branch. Needs no dialog. The result is a slice of `buf`.
 pub fn buildErrorAck(resp: msg.Response, buf: []u8) ![]u8 {
     var vias = std.mem.splitScalar(u8, resp.via, ',');
     var uri = extractUri(resp.to);
@@ -477,6 +482,7 @@ test "buildTimeoutResponse renders 408" {
     );
 }
 
+/// Builds a minimal INVITE request with the given Max-Forwards.
 fn mfTestRequest(max_forwards: ?u32) msg.Request {
     return .{
         .method = .INVITE,
@@ -500,6 +506,7 @@ fn mfTestRequest(max_forwards: ?u32) msg.Request {
     };
 }
 
+/// PBX address used by the forwarding tests.
 const mfTestPbxAddr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address{ .bytes = .{ 127, 0, 0, 1 }, .port = 5060 } };
 
 test "buildForwardedRequest decrements Max-Forwards" {
