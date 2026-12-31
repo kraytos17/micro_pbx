@@ -100,6 +100,8 @@ pub fn main(init: std.process.Init) !void {
     };
 
     const config = options.config;
+    // Every call with media holds two relay sockets.
+    std.process.raiseFileDescriptorLimit();
     var server = try pbx.Pbx.init(gpa.allocator(), init.io, config);
     defer server.deinit();
     if (server.auth.loadUsersFile(options.users_path)) |loaded| {

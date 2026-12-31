@@ -108,7 +108,7 @@ These are not challenged; the source address identifies the sender.
 
 - **ACK** is accepted from the caller, and from the callee for its own
   re-INVITE. It is forwarded to the other side. The first one marks the call
-  established and opens the relay sockets.
+  established.
 - **BYE** is accepted from either party. It is forwarded to the registered
   contact of the Request-URI, falling back to the other leg. Media stops at
   once, but the dialog stays until the response arrives so it can be routed, or
@@ -123,7 +123,7 @@ A BYE or CANCEL that does not match gets 481.
 | Resource | Owner | Released by |
 |---|---|---|
 | Dialog state and its client transaction | per-dialog arena | `Pbx.dropCall` |
-| RTP session and relay sockets | `rtp.Sessions` | `removeSession` or `deinit` |
+| RTP session and relay sockets (bound at INVITE, busy ports skipped) | `rtp.Sessions` | `removeSession` or `deinit` |
 | Server transaction cache | `TransactionLayer` | `sweepTerminated` or `deinit` |
 | Registrations | `Registrar` | unregister, expiry or `deinit` |
 | Nonces | `Auth` | use, expiry, eviction or `deinit` |

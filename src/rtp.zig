@@ -75,10 +75,10 @@ pub const Session = struct {
     relay_caller_port: u16,
     /// PBX relay port advertised to the callee.
     relay_callee_port: u16,
-    /// Relay socket facing the caller; owned, closed by removeSession/deinit.
-    caller_sock: ?transport.UdpSocket,
-    /// Relay socket facing the callee; owned, closed by removeSession/deinit.
-    callee_sock: ?transport.UdpSocket,
+    /// Bound to `relay_caller_port`; owned, closed by removeSession/deinit.
+    caller_sock: transport.UdpSocket,
+    /// Bound to `relay_callee_port`; owned, closed by removeSession/deinit.
+    callee_sock: transport.UdpSocket,
     caller_payload_type: u7,
     /// 0 until answered.
     callee_payload_type: u7,
@@ -88,6 +88,8 @@ pub const Session = struct {
 
 /// Per socket and pass; about a second of 20ms audio.
 const max_packets_per_drain = 50;
+/// Port pairs tried before giving up on a new session.
+const max_port_attempts = 100;
 
 /// Allocates and tracks RTP sessions and their relay ports.
 pub const Sessions = struct {
@@ -95,13 +97,18 @@ pub const Sessions = struct {
     /// Base of the next relay port pair.
     next_port: u16,
     allocator: std.mem.Allocator,
+    io: std.Io,
+    /// Local address for relay sockets.
+    bind_ip: [4]u8,
 
     /// Returns an empty table.
-    pub fn init(allocator: std.mem.Allocator) Sessions {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, bind_ip: [4]u8) Sessions {
         return .{
             .sessions = std.StringHashMap(Session).init(allocator),
             .next_port = 10000,
             .allocator = allocator,
+            .io = io,
+            .bind_ip = bind_ip,
         };
     }
 
@@ -109,15 +116,16 @@ pub const Sessions = struct {
     pub fn deinit(self: *Sessions) void {
         var it = self.sessions.iterator();
         while (it.next()) |entry| {
-            if (entry.value_ptr.caller_sock) |*sock| sock.deinit();
-            if (entry.value_ptr.callee_sock) |*sock| sock.deinit();
+            entry.value_ptr.caller_sock.deinit();
+            entry.value_ptr.callee_sock.deinit();
             self.allocator.free(entry.key_ptr.*);
         }
         self.sessions.deinit();
     }
 
-    /// Adds an unanswered session with a new relay port pair and returns a
-    /// copy of it; use getSession to mutate. Fails on OOM.
+    /// Adds an unanswered session, replacing any for `call_id`, and returns a
+    /// copy of it; use getSession to mutate. Fails with NoRelayPorts when no
+    /// port pair can be bound, or on OOM.
     pub fn createSession(
         self: *Sessions,
         call_id: []const u8,
@@ -125,10 +133,13 @@ pub const Sessions = struct {
         caller_ip: net.IpAddress,
         caller_pt: u7,
     ) !Session {
-        if (self.next_port > 60000) self.next_port = 10000;
-        const relay_caller = self.next_port;
-        const relay_callee = self.next_port + 2;
-        self.next_port += 4;
+        self.removeSession(call_id);
+        var pair = try self.bindPair();
+        errdefer {
+            pair.caller.deinit();
+            pair.callee.deinit();
+        }
+
         const call_id_owned = try self.allocator.dupe(u8, call_id);
         errdefer self.allocator.free(call_id_owned);
         const session = Session{
@@ -138,16 +149,32 @@ pub const Sessions = struct {
             .callee_ip = .{ .ip4 = net.Ip4Address.unspecified(0) },
             // Port 0 means unanswered; relayPacket relies on it.
             .callee_rtp_port = 0,
-            .relay_caller_port = relay_caller,
-            .relay_callee_port = relay_callee,
-            .caller_sock = null,
-            .callee_sock = null,
+            .relay_caller_port = pair.port,
+            .relay_callee_port = pair.port + 2,
+            .caller_sock = pair.caller,
+            .callee_sock = pair.callee,
             .caller_payload_type = caller_pt,
             .callee_payload_type = 0,
         };
 
         try self.sessions.put(call_id_owned, session);
         return session;
+    }
+
+    /// Opens both relay sockets on the next free port pair.
+    fn bindPair(self: *Sessions) error{NoRelayPorts}!struct { port: u16, caller: transport.UdpSocket, callee: transport.UdpSocket } {
+        for (0..max_port_attempts) |_| {
+            if (self.next_port > 60000) self.next_port = 10000;
+            const port = self.next_port;
+            self.next_port += 4;
+            var caller = transport.UdpSocket.initOn(self.io, self.bind_ip, port) catch continue;
+            const callee = transport.UdpSocket.initOn(self.io, self.bind_ip, port + 2) catch {
+                caller.deinit();
+                continue;
+            };
+            return .{ .port = port, .caller = caller, .callee = callee };
+        }
+        return error.NoRelayPorts;
     }
 
     /// Returns the session, or null. The pointer is invalidated by table changes.
@@ -188,40 +215,31 @@ pub const Sessions = struct {
     /// Returns true if any relay socket is open, so the run loop must poll
     /// for media.
     pub fn hasOpenRelays(self: *Sessions) bool {
-        var it = self.sessions.iterator();
-        while (it.next()) |entry| {
-            const session = entry.value_ptr;
-            if (session.caller_sock != null or session.callee_sock != null) return true;
-        }
-        return false;
+        return self.sessions.count() > 0;
     }
 
     /// Closes the call's relay sockets and removes it, if present.
     pub fn removeSession(self: *Sessions, call_id: []const u8) void {
-        if (self.sessions.getPtr(call_id)) |session| {
-            if (session.caller_sock) |*sock| sock.deinit();
-            if (session.callee_sock) |*sock| sock.deinit();
-            session.caller_sock = null;
-            session.callee_sock = null;
-        }
         if (self.sessions.fetchRemove(call_id)) |kv| {
+            var session = kv.value;
+            session.caller_sock.deinit();
+            session.callee_sock.deinit();
             self.allocator.free(kv.key);
         }
     }
 
     /// Relays the packets queued on each relay socket, up to
     /// `max_packets_per_drain`; receive and send errors are ignored.
-    pub fn drain(self: *Sessions, sip_socket: *transport.UdpSocket, rtp_buf: []u8) void {
+    pub fn drain(self: *Sessions, rtp_buf: []u8) void {
         const poll = transport.pollTimeout();
         var it = self.sessions.iterator();
         while (it.next()) |entry| {
             const session = entry.value_ptr;
-            for ([_]*?transport.UdpSocket{ &session.caller_sock, &session.callee_sock }) |maybe_sock| {
-                const sock = if (maybe_sock.*) |*s| s else continue;
+            for ([_]*transport.UdpSocket{ &session.caller_sock, &session.callee_sock }) |sock| {
                 // Capped so that a flooding peer cannot starve SIP.
                 for (0..max_packets_per_drain) |_| {
                     const r = sock.recvFromTimeout(rtp_buf, poll) catch break;
-                    relayPacket(r.data, r.from, session, sip_socket) catch continue;
+                    relayPacket(r.data, r.from, session) catch continue;
                 }
             }
         }
@@ -230,13 +248,11 @@ pub const Sessions = struct {
 
 /// Forwards an RTP packet to the other party if `from` matches a party's IPv4
 /// address and port, else drops it. Sends from the destination's relay socket
-/// so replies return there, or from `sip_socket` if it is not open yet.
-/// Returns header parse and send errors.
+/// so replies return there. Returns header parse and send errors.
 pub fn relayPacket(
     packet: []const u8,
     from: net.IpAddress,
     session: *Session,
-    sip_socket: *transport.UdpSocket,
 ) !void {
     _ = try Header.parse(packet);
     if (std.mem.eql(u8, &from.ip4.bytes, &session.caller_ip.ip4.bytes) and
@@ -246,11 +262,7 @@ pub fn relayPacket(
             session.heard = true;
             log.debug("RTP: Forwarding from caller to callee: {} bytes", .{packet.len});
             const dest = net.IpAddress{ .ip4 = net.Ip4Address{ .bytes = session.callee_ip.ip4.bytes, .port = session.callee_rtp_port } };
-            if (session.callee_sock) |*sock| {
-                try sock.sendTo(packet, dest);
-            } else {
-                try sip_socket.sendTo(packet, dest);
-            }
+            try session.callee_sock.sendTo(packet, dest);
         }
     } else if (std.mem.eql(u8, &from.ip4.bytes, &session.callee_ip.ip4.bytes) and
         from.ip4.port == session.callee_rtp_port)
@@ -258,11 +270,7 @@ pub fn relayPacket(
         session.heard = true;
         log.debug("RTP: Forwarding from callee to caller: {} bytes", .{packet.len});
         const dest = net.IpAddress{ .ip4 = net.Ip4Address{ .bytes = session.caller_ip.ip4.bytes, .port = session.caller_rtp_port } };
-        if (session.caller_sock) |*sock| {
-            try sock.sendTo(packet, dest);
-        } else {
-            try sip_socket.sendTo(packet, dest);
-        }
+        try session.caller_sock.sendTo(packet, dest);
     }
 }
 
@@ -373,8 +381,43 @@ test "RTP payload strips padding" {
     try std.testing.expectEqualStrings(&.{ 0x11, 0x22, 0x33, 0x44 }, payload);
 }
 
+fn testSessions() Sessions {
+    return Sessions.init(std.testing.allocator, std.testing.io, @splat(0));
+}
+
+test "createSession skips a port pair it cannot bind" {
+    var sessions = testSessions();
+    defer sessions.deinit();
+    // Either relay port of the first pair being busy rules the pair out.
+    var blocker = try transport.UdpSocket.init(std.testing.io, 10002);
+    defer blocker.deinit();
+
+    const caller = net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) };
+    const session = try sessions.createSession("call-busy", 20000, caller, 0);
+    try std.testing.expectEqual(10004, session.relay_caller_port);
+    try std.testing.expectEqual(10006, session.relay_callee_port);
+    // The half-bound first pair must have been released.
+    var released = try transport.UdpSocket.init(std.testing.io, 10000);
+    released.deinit();
+}
+
+test "createSession fails when every attempted pair is busy" {
+    var sessions = testSessions();
+    defer sessions.deinit();
+
+    var blockers: [max_port_attempts]transport.UdpSocket = undefined;
+    for (&blockers, 0..) |*blocker, i| {
+        blocker.* = try transport.UdpSocket.init(std.testing.io, @intCast(10000 + 4 * i));
+    }
+    defer for (&blockers) |*blocker| blocker.deinit();
+
+    const caller = net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) };
+    try std.testing.expectError(error.NoRelayPorts, sessions.createSession("call-full", 20000, caller, 0));
+    try std.testing.expect(!sessions.hasOpenRelays());
+}
+
 test "RTP relay matches by IP and port, not port alone" {
-    var sessions = Sessions.init(std.testing.allocator);
+    var sessions = testSessions();
     defer sessions.deinit();
 
     const caller_ip = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address{ .bytes = .{ 192, 168, 1, 10 }, .port = 5070 } };
@@ -388,29 +431,26 @@ test "RTP relay matches by IP and port, not port alone" {
     session.callee_ip = dest_addr;
     session.callee_rtp_port = dest_addr.ip4.port;
 
-    var relay = try transport.UdpSocket.init(std.testing.io, 0);
-    defer relay.deinit();
-
     const packet = [_]u8{ 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03 };
 
     const matching_from = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address{ .bytes = .{ 192, 168, 1, 10 }, .port = 20000 } };
-    try relayPacket(&packet, matching_from, session, &relay);
+    try relayPacket(&packet, matching_from, session);
     var recv_buf: [64]u8 = undefined;
     const received = try dest.recvFrom(&recv_buf);
     try std.testing.expectEqual(@as(usize, 15), received.data.len);
 
     const wrong_ip = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address{ .bytes = .{ 192, 168, 1, 99 }, .port = 20000 } };
-    try relayPacket(&packet, wrong_ip, session, &relay);
+    try relayPacket(&packet, wrong_ip, session);
 
     // Had wrong_ip been forwarded, its packet would be queued ahead of this one.
-    try relayPacket(&packet, matching_from, session, &relay);
+    try relayPacket(&packet, matching_from, session);
     const second = try dest.recvFrom(&recv_buf);
     try std.testing.expectEqual(@as(usize, 15), second.data.len);
     try std.testing.expectEqualStrings(&packet, second.data);
 }
 
 test "RTP relay forwards callee to caller with intact bytes" {
-    var sessions = Sessions.init(std.testing.allocator);
+    var sessions = testSessions();
     defer sessions.deinit();
 
     var dest = try transport.UdpSocket.init(std.testing.io, 0);
@@ -424,13 +464,10 @@ test "RTP relay forwards callee to caller with intact bytes" {
     session.callee_ip = callee_ip;
     session.callee_rtp_port = 30000;
 
-    var relay = try transport.UdpSocket.init(std.testing.io, 0);
-    defer relay.deinit();
-
     const packet = [_]u8{ 0x80, 0x08, 0xAB, 0xCD, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0xDE, 0xAD, 0xBE, 0xEF };
 
     const callee_from = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address{ .bytes = .{ 192, 168, 1, 20 }, .port = 30000 } };
-    try relayPacket(&packet, callee_from, session, &relay);
+    try relayPacket(&packet, callee_from, session);
 
     var recv_buf: [64]u8 = undefined;
     const received = try dest.recvFrom(&recv_buf);
@@ -439,7 +476,7 @@ test "RTP relay forwards callee to caller with intact bytes" {
 }
 
 test "RTP relay drops caller packet before callee SDP arrives" {
-    var sessions = Sessions.init(std.testing.allocator);
+    var sessions = testSessions();
     defer sessions.deinit();
 
     const caller_ip = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address{ .bytes = .{ 192, 168, 1, 10 }, .port = 5070 } };
@@ -448,35 +485,26 @@ test "RTP relay drops caller packet before callee SDP arrives" {
     const session = sessions.getSession("call-nocallee").?;
     try std.testing.expectEqual(@as(u16, 0), session.callee_ip.ip4.port);
 
-    var relay = try transport.UdpSocket.init(std.testing.io, 0);
-    defer relay.deinit();
-
     const packet = [_]u8{ 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 };
     const matching_from = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address{ .bytes = .{ 192, 168, 1, 10 }, .port = 20000 } };
 
-    try relayPacket(&packet, matching_from, session, &relay);
-    try std.testing.expectEqual(@as(u16, 0), session.callee_ip.ip4.port);
-
-    var recv_buf: [64]u8 = undefined;
-    const res = relay.recvFromTimeout(&recv_buf, transport.pollTimeout());
-    try std.testing.expectError(error.Timeout, res);
+    try relayPacket(&packet, matching_from, session);
+    try std.testing.expect(!session.heard);
 }
 
 test "RTP relay ignores packets from unknown sources" {
-    var sessions = Sessions.init(std.testing.allocator);
+    var sessions = testSessions();
     defer sessions.deinit();
 
     const caller_ip = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address{ .bytes = .{ 192, 168, 1, 10 }, .port = 5070 } };
     _ = try sessions.createSession("call-unknown", 20000, caller_ip, 0);
 
-    var relay = try transport.UdpSocket.init(std.testing.io, 0);
-    defer relay.deinit();
-
     const packet = [_]u8{ 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 };
     const stranger = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address{ .bytes = .{ 10, 9, 9, 9 }, .port = 9999 } };
     const session = sessions.getSession("call-unknown").?;
 
-    try relayPacket(&packet, stranger, session, &relay);
+    try relayPacket(&packet, stranger, session);
+    try std.testing.expect(!session.heard);
 }
 
 test "RTP header rejects bad version and short packets" {
@@ -490,7 +518,7 @@ test "RTP header rejects bad version and short packets" {
 }
 
 test "setCallee records the answered endpoint, ignores unknown calls" {
-    var sessions = Sessions.init(std.testing.allocator);
+    var sessions = testSessions();
     defer sessions.deinit();
 
     const caller_ip = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address{ .bytes = .{ 192, 168, 1, 10 }, .port = 5070 } };
@@ -511,7 +539,7 @@ test "setCallee records the answered endpoint, ignores unknown calls" {
 
 test "RTP relay end-to-end through session sockets, mismatched UA ports" {
     const io = std.testing.io;
-    var sessions = Sessions.init(std.testing.allocator);
+    var sessions = testSessions();
     defer sessions.deinit();
 
     var caller = try transport.UdpSocket.init(io, 0);
@@ -529,43 +557,30 @@ test "RTP relay end-to-end through session sockets, mismatched UA ports" {
     sessions.setCallee("call-e2e", callee_ip, callee_port, 0);
 
     const session = sessions.getSession("call-e2e").?;
-    session.caller_sock = try transport.UdpSocket.init(io, session.relay_caller_port);
-    session.callee_sock = try transport.UdpSocket.init(io, session.relay_callee_port);
-
-    // Stands in for the SIP socket.
-    var out = try transport.UdpSocket.init(io, 0);
-    defer out.deinit();
-
     var rtp_buf: [256]u8 = undefined;
     var recv_buf: [256]u8 = undefined;
     const pkt1 = [_]u8{ 0x80, 0x00, 0x12, 0x34, 0, 0, 0, 1, 0, 0, 0, 7, 0xAA, 0xBB };
     const pkt2 = [_]u8{ 0x80, 0x08, 0x56, 0x78, 0, 0, 0, 2, 0, 0, 0, 9, 0xCC, 0xDD };
 
     try caller.sendTo(&pkt1, .{ .ip4 = std.Io.net.Ip4Address.loopback(session.relay_caller_port) });
-    sessions.drain(&out, &rtp_buf);
+    sessions.drain(&rtp_buf);
     const got1 = try callee.recvFromTimeout(&recv_buf, transport.timeoutMs(2000));
     try std.testing.expectEqualStrings(&pkt1, got1.data);
 
     try callee.sendTo(&pkt2, .{ .ip4 = std.Io.net.Ip4Address.loopback(session.relay_callee_port) });
-    sessions.drain(&out, &rtp_buf);
+    sessions.drain(&rtp_buf);
     const got2 = try caller.recvFromTimeout(&recv_buf, transport.timeoutMs(2000));
     try std.testing.expectEqualStrings(&pkt2, got2.data);
 }
 
 test "hasOpenRelays tracks relay socket lifetime" {
-    const io = std.testing.io;
-    var sessions = Sessions.init(std.testing.allocator);
+    var sessions = testSessions();
     defer sessions.deinit();
 
     try std.testing.expect(!sessions.hasOpenRelays());
 
     const loopback = std.Io.net.Ip4Address.loopback(0);
     _ = try sessions.createSession("call-relayq", 20000, .{ .ip4 = loopback }, 0);
-    try std.testing.expect(!sessions.hasOpenRelays());
-
-    const session = sessions.getSession("call-relayq").?;
-    session.caller_sock = try transport.UdpSocket.init(io, 0);
-    session.callee_sock = try transport.UdpSocket.init(io, 0);
     try std.testing.expect(sessions.hasOpenRelays());
 
     sessions.removeSession("call-relayq");

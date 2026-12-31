@@ -23,8 +23,8 @@ Limitations and open work. Last reviewed 2026-12-31.
 - No session timers. SDP in an ACK (offerless re-INVITE) is not rewritten.
 - Only INVITE is retransmitted by the PBX.
 - MESSAGE's `200 OK` means accepted, not delivered.
-- Relay ports start at 10000, advance by 4 and wrap at 60000 without checking
-  whether a port is still in use.
+- Relay ports start at 10000, advance by 4 and wrap at 60000. A call is refused
+  with 503 if 100 pairs in a row are busy.
 - At most 512 dialogs, 512 cached transactions and 1024 nonces.
 
 ## Bugs

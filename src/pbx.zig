@@ -55,8 +55,6 @@ pub const Pbx = struct {
     rtp_sessions: rtp.Sessions,
     /// Address written into Via, Record-Route and SDP.
     pbx_addr: std.Io.net.IpAddress,
-    /// Local address for the SIP and relay sockets.
-    bind_ip: [4]u8,
     ip_text: [15]u8,
     ip_text_len: u8,
     /// Reset every event-loop iteration; dupe anything that must outlive it.
@@ -76,9 +74,8 @@ pub const Pbx = struct {
             .auth = auth.Auth.init(allocator, io),
             .txn_layer = txn.TransactionLayer.init(allocator, io),
             .calls = std.StringHashMap(call.Dialog).init(allocator),
-            .rtp_sessions = rtp.Sessions.init(allocator),
+            .rtp_sessions = rtp.Sessions.init(allocator, io, config.bind),
             .pbx_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address{ .bytes = ip, .port = config.port } },
-            .bind_ip = config.bind,
             .ip_text = undefined,
             .ip_text_len = 0,
             .scratch = std.heap.ArenaAllocator.init(allocator),
@@ -121,7 +118,7 @@ pub const Pbx = struct {
         var rtp_buf: [2048]u8 = undefined;
         while (true) {
             _ = self.scratch.reset(.retain_capacity);
-            self.rtp_sessions.drain(&self.socket, &rtp_buf);
+            self.rtp_sessions.drain(&rtp_buf);
             // Lazy expiry alone would leak contacts nobody looks up again.
             const now_ms = std.Io.Timestamp.now(self.io, std.Io.Clock.real).toMilliseconds();
             if (now_ms - self.last_reg_sweep_ms >= reg_sweep_interval_ms) {
@@ -536,7 +533,16 @@ pub const Pbx = struct {
         if (req.content_type) |ct| {
             if (std.mem.eql(u8, ct, "application/sdp") and req.body.len > 0) {
                 if (sdp.parseSdp(req.body)) |media| {
-                    const session = try self.rtp_sessions.createSession(req.call_id, media.port, from, media.payload_type);
+                    const session = self.rtp_sessions.createSession(req.call_id, media.port, from, media.payload_type) catch |err| switch (err) {
+                        error.NoRelayPorts => {
+                            log.warn("INVITE {s} refused: no free relay ports", .{req.request_uri});
+                            const refused = try proxy.buildResponse(resp_buf, 503, "Service Unavailable", req, null);
+                            try self.socket.sendTo(refused, from);
+                            self.cacheResponse(req.via_branch, .INVITE, refused, from);
+                            return;
+                        },
+                        else => return err,
+                    };
                     invite_req.body = try sdp.rewriteSdp(req.body, self.advertisedIp(), session.relay_callee_port, arena);
                 } else |_| {
                     log.warn("could not parse caller SDP in INVITE", .{});
@@ -586,7 +592,12 @@ pub const Pbx = struct {
                     const session = if (self.rtp_sessions.getSession(call_id)) |s|
                         s.*
                     else if (!from_callee)
-                        try self.rtp_sessions.createSession(call_id, media.port, from, media.payload_type)
+                        self.rtp_sessions.createSession(call_id, media.port, from, media.payload_type) catch |err| {
+                            call_ctx.invite_cseq = req.cseq_num;
+                            call_ctx.caller_rejected_cseq = req.cseq_num;
+                            try proxy.sendResponse(&self.socket, from, fwd_buf, 503, "Service Unavailable", req);
+                            return err;
+                        }
                     else
                         null;
                     if (session) |s| {
@@ -676,8 +687,8 @@ pub const Pbx = struct {
         }
     }
 
-    /// Forwards an ACK to the other side, marks the call established and opens
-    /// the relay sockets. The callee may only ACK its own re-INVITE.
+    /// Forwards an ACK to the other side and marks the call established. The
+    /// callee may only ACK its own re-INVITE.
     fn onAck(
         self: *Pbx,
         req: msg.Request,
@@ -712,23 +723,6 @@ pub const Pbx = struct {
             proxy.handleAck(req, dest_addr, &self.reg, &self.socket, self.pbx_addr, branch, fwd_buf) catch |err| {
                 log.err("handleAck error: {}", .{err});
             };
-            if (self.rtp_sessions.getSession(req.call_id)) |session| {
-                // Open once: re-INVITE ACKs must not rebind held ports.
-                if (session.caller_sock == null) {
-                    if (transport.UdpSocket.initOn(self.io, self.bind_ip, session.relay_caller_port)) |sock| {
-                        session.caller_sock = sock;
-                    } else |err| {
-                        log.err("caller relay socket failed: {}", .{err});
-                    }
-                }
-                if (session.callee_sock == null) {
-                    if (transport.UdpSocket.initOn(self.io, self.bind_ip, session.relay_callee_port)) |sock| {
-                        session.callee_sock = sock;
-                    } else |err| {
-                        log.err("callee relay socket failed: {}", .{err});
-                    }
-                }
-            }
         } else {
             // Forwarding would bounce the ACK back to its sender.
             log.debug("ACK for unknown call {s} from {}, dropping", .{ req.call_id, from });
@@ -1033,6 +1027,28 @@ fn testServerWith(allocator: std.mem.Allocator, config: Config) !Pbx {
     try server.auth.addUser("alice", "alicepass");
     try server.auth.addUser("bob", "bobpass");
     return server;
+}
+
+test "e2e INVITE with no free relay port gets 503 and leaves no state" {
+    var p: Peers = undefined;
+    try p.init("c-ports");
+    defer p.deinit();
+
+    // Occupy every pair the next session would try.
+    var blockers: [100]?transport.UdpSocket = @splat(null);
+    defer for (&blockers) |*slot| {
+        if (slot.*) |*sock| sock.deinit();
+    };
+    const first = p.server.rtp_sessions.next_port;
+    for (&blockers, 0..) |*slot, i| {
+        slot.* = try transport.UdpSocket.init(std.testing.io, first + @as(u16, @intCast(4 * i)));
+    }
+
+    try inviteHandshake(&p.server, "c-full", "z9hG4bKfull", p.alice_addr, true, &p.resp_buf, &p.fwd_buf);
+    try std.testing.expect(std.mem.startsWith(u8, try p.atAlice(), "SIP/2.0 503 "));
+    try std.testing.expect(!p.server.calls.contains("c-full"));
+    try std.testing.expect(p.server.rtp_sessions.getSession("c-full") == null);
+    try Peers.expectSilence(&p.bob);
 }
 
 test "advertised address appears in Via, Record-Route and both SDPs" {
@@ -1492,7 +1508,7 @@ test "e2e registration expiry with short TTL" {
     try std.testing.expect(server.reg.lookup("sip:short") == null);
 }
 
-test "e2e RTP session created on INVITE with SDP, sockets opened on ACK" {
+test "e2e RTP session holds its relay ports from INVITE to BYE" {
     var server = try testServer(std.testing.allocator);
     defer server.deinit();
 
@@ -1507,6 +1523,8 @@ test "e2e RTP session created on INVITE with SDP, sockets opened on ACK" {
     const session = server.rtp_sessions.getSession(call_id).?;
     try std.testing.expectEqual(@as(u16, 20000), session.caller_rtp_port);
     try std.testing.expectEqual(@as(u7, 0), session.caller_payload_type);
+    try std.testing.expectError(error.SocketBindFailed, transport.UdpSocket.init(std.testing.io, session.relay_caller_port));
+    try std.testing.expectError(error.SocketBindFailed, transport.UdpSocket.init(std.testing.io, session.relay_callee_port));
 
     try deliverResponse(&server, "SIP/2.0 200 OK\r\n" ++
         "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKrtp\r\n" ++
@@ -1536,9 +1554,6 @@ test "e2e RTP session created on INVITE with SDP, sockets opened on ACK" {
         "Content-Length: 0\r\n" ++
         "\r\n");
     try server.onAck(ack_req, test_alice_addr, &fwd_buf);
-    const rtp_session = server.rtp_sessions.getSession(call_id).?;
-    try std.testing.expect(rtp_session.caller_sock != null);
-    try std.testing.expect(rtp_session.callee_sock != null);
 
     const bye_req = try parseRequest("BYE sip:bob@127.0.0.1:5060 SIP/2.0\r\n" ++
         "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKbyertp\r\n" ++
