@@ -84,6 +84,9 @@ pub const Session = struct {
     callee_payload_type: u7,
 };
 
+/// Per socket and pass; about a second of 20ms audio.
+const max_packets_per_drain = 50;
+
 /// Allocates and tracks RTP sessions and their relay ports.
 pub const Sessions = struct {
     sessions: std.StringHashMap(Session),
@@ -204,22 +207,20 @@ pub const Sessions = struct {
         }
     }
 
-    /// Reads at most one packet from each relay socket into `rtp_buf` and
-    /// relays it; receive and send errors are ignored.
+    /// Relays the packets queued on each relay socket, up to
+    /// `max_packets_per_drain`; receive and send errors are ignored.
     pub fn drain(self: *Sessions, sip_socket: *transport.UdpSocket, rtp_buf: []u8) void {
         const poll = transport.pollTimeout();
         var it = self.sessions.iterator();
         while (it.next()) |entry| {
             const session = entry.value_ptr;
-            if (session.caller_sock) |*sock| {
-                if (sock.recvFromTimeout(rtp_buf, poll)) |r| {
+            for ([_]*?transport.UdpSocket{ &session.caller_sock, &session.callee_sock }) |maybe_sock| {
+                const sock = if (maybe_sock.*) |*s| s else continue;
+                // Capped so that a flooding peer cannot starve SIP.
+                for (0..max_packets_per_drain) |_| {
+                    const r = sock.recvFromTimeout(rtp_buf, poll) catch break;
                     relayPacket(r.data, r.from, session, sip_socket) catch continue;
-                } else |_| {}
-            }
-            if (session.callee_sock) |*sock| {
-                if (sock.recvFromTimeout(rtp_buf, poll)) |r| {
-                    relayPacket(r.data, r.from, session, sip_socket) catch continue;
-                } else |_| {}
+                }
             }
         }
     }

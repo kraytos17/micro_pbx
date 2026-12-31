@@ -160,8 +160,10 @@ def register(user, password, port, expires=3600, use_qop=False, timeout=5,
     qop, negative) never alias an earlier transaction.
     """
     uri = f"sip:{user}@{host}:{pbx_port}"
-    call_id = f"pyreg-{user}-qop" if use_qop else f"pyreg-{user}"
     tag = os.urandom(4).hex()
+    # Unique per call: the registrar ignores a repeated Call-ID whose CSeq has
+    # not advanced, so a phone moving ports would keep its old address.
+    call_id = f"pyreg-{user}-{'qop-' if use_qop else ''}{tag}"
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind((host, port))

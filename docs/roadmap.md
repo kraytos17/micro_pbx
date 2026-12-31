@@ -5,6 +5,7 @@ Limitations and open work. Last reviewed 2026-12-31.
 ## Current limitations
 
 - IPv4 and UDP only: no TCP, TLS, SIPS, IPv6 or SRTP.
+- One contact per account: the last device to register gets the calls.
 - No NAT traversal: peers must reach the advertised address directly, and send
   media from the address they signal from.
 - `a=rtcp` lines in SDP are not rewritten, so RTCP bypasses the relay.

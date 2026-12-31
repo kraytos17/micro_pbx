@@ -27,6 +27,9 @@ class Pjsua:
             time.sleep(0.1)
         raise AssertionError(f"no '{pattern}' x{count} in {self.log_path}")
 
+    def text(self):
+        return self.log_path.read_text(errors="replace")
+
     def command(self, line):
         self.proc.stdin.write(f"{line}\n".encode())
         self.proc.stdin.flush()

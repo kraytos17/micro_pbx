@@ -42,6 +42,15 @@ The `pjsua_*` scenarios are skipped when `pjsua` (from pjproject) is not on the
 | `garbage_datagrams_ignored` | malformed input does not disturb the PBX |
 | `no_errors` | the PBX logged no errors during the run |
 
+## Several phones (`test_multi.py`)
+
+Six users (`alice` to `frank`) as scripted phones from `interop/phone.py`, which
+label their audio so a test can tell who it came from, plus `pjsua` for real
+client behavior. Covered: concurrent calls without cross-talk, ending one of
+them, calls set up together, two users calling each other, a third party's BYE,
+30 calls in a row, two devices on one account, sign-out, relay latency and
+loss, a busy phone, and a phone that vanishes mid-call (slow).
+
 ## Run suites serially
 
 Never run `zig build test` and pytest at the same time, or two pytest runs.
@@ -60,6 +69,10 @@ The PBX routes by source address, so these are fixed.
 | 5070 | SIPp callee and registered contact (`UAS_PORT`) |
 | 5080 | second PBX on the LAN address (`pjsua_over_lan_address`) |
 | 5090, 5092 | unit-test peers (`test_alice_addr`, `test_bob_addr`) |
+| 5100–5103 | `pjsua` phones in `test_multi.py` |
+| 5200–5210 | scripted phones |
+| 21000–21020 | scripted phones' RTP |
+| 22000–22015 | `test_multi.py` `pjsua` RTP |
 | 20000 | Python caller RTP |
 | 20002 | Python caller RTP after re-INVITE |
 | 4000–4001 | SIPp callee RTP and RTCP |
