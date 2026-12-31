@@ -320,8 +320,8 @@ def test_s9_rtp_relay(pbx, logs_dir):
                     assert got == want, "relay mangled or reordered media"
                 caller_logged = logs_dir / "pbx.log"
                 text = caller_logged.read_text(errors="replace")
-                assert "Forwarding from caller to callee" in text
-                assert "Forwarding from callee to caller" in text
+                assert "audio from caller started" in text
+                assert "audio from callee started" in text
                 dlg.bye("bob", call_id, 3, "pyalice1",
                         parse_to_tag(ok))
             finally:
@@ -441,8 +441,8 @@ def test_pjsua_to_pjsua(pbx, logs_dir, hangs_up):
         with (
             expect_log_growth(logs_dir, "removed on BYE response"),
             expect_log_growth(logs_dir, "established"),
-            expect_log_growth(logs_dir, "Forwarding from caller to callee"),
-            expect_log_growth(logs_dir, "Forwarding from callee to caller"),
+            expect_log_growth(logs_dir, "audio from caller started"),
+            expect_log_growth(logs_dir, "audio from callee started"),
             pjsua(logs_dir, f"pj2-{hangs_up}-alice", "alice", "alicepass",
                   UAC_PORT, 20000,
                   f"sip:bob@{PBX_HOST}:{PBX_PORT}") as alice,
@@ -529,8 +529,8 @@ def test_pjsua_over_lan_address(tmp_path, logs_dir, pbx):
 
     text = log_path.read_text(errors="replace")
     assert f"advertising {lan}" in text
-    for needle in ("Forwarding from caller to callee",
-                   "Forwarding from callee to caller",
+    for needle in ("audio from caller started",
+                   "audio from callee started",
                    "removed on BYE response"):
         assert needle in text, f"no '{needle}' in {log_path}"
     assert "] error(" not in text

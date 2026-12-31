@@ -84,6 +84,12 @@ pub const Session = struct {
     callee_payload_type: u7,
     /// Set when a packet from either party arrives; the reader clears it.
     heard: bool = false,
+    /// Packets relayed from each party, and dropped as from neither.
+    from_caller: u64 = 0,
+    from_callee: u64 = 0,
+    rejected: u64 = 0,
+    /// A rejection was already logged for the current endpoints.
+    warned: bool = false,
 };
 
 /// Per socket and pass; about a second of 20ms audio.
@@ -195,6 +201,7 @@ pub const Sessions = struct {
         session.caller_ip = caller_ip;
         session.caller_rtp_port = caller_port;
         session.caller_payload_type = caller_pt;
+        session.warned = false;
     }
 
     /// Records the callee's media endpoint from its answer SDP.
@@ -210,6 +217,7 @@ pub const Sessions = struct {
         session.callee_ip = callee_ip;
         session.callee_rtp_port = callee_port;
         session.callee_payload_type = callee_pt;
+        session.warned = false;
     }
 
     /// Returns true if any relay socket is open, so the run loop must poll
@@ -222,6 +230,10 @@ pub const Sessions = struct {
     pub fn removeSession(self: *Sessions, call_id: []const u8) void {
         if (self.sessions.fetchRemove(call_id)) |kv| {
             var session = kv.value;
+            log.info("call {s}: relayed {d} packets from caller, {d} from callee, rejected {d}", .{
+                kv.key, session.from_caller, session.from_callee, session.rejected,
+            });
+
             session.caller_sock.deinit();
             session.callee_sock.deinit();
             self.allocator.free(kv.key);
@@ -248,7 +260,9 @@ pub const Sessions = struct {
 
 /// Forwards an RTP packet to the other party if `from` matches a party's IPv4
 /// address and port, else drops it. Sends from the destination's relay socket
-/// so replies return there. Returns header parse and send errors.
+/// so replies return there. Logs when each party's audio starts and, once the
+/// call is answered, the first packet from anyone else. Returns header parse
+/// and send errors.
 pub fn relayPacket(
     packet: []const u8,
     from: net.IpAddress,
@@ -260,7 +274,8 @@ pub fn relayPacket(
     {
         if (session.callee_rtp_port != 0) {
             session.heard = true;
-            log.debug("RTP: Forwarding from caller to callee: {} bytes", .{packet.len});
+            if (session.from_caller == 0) log.info("call {s}: audio from caller started ({f})", .{ session.call_id, from });
+            session.from_caller += 1;
             const dest = net.IpAddress{ .ip4 = net.Ip4Address{ .bytes = session.callee_ip.ip4.bytes, .port = session.callee_rtp_port } };
             try session.callee_sock.sendTo(packet, dest);
         }
@@ -268,10 +283,50 @@ pub fn relayPacket(
         from.ip4.port == session.callee_rtp_port)
     {
         session.heard = true;
-        log.debug("RTP: Forwarding from callee to caller: {} bytes", .{packet.len});
+        if (session.from_callee == 0) log.info("call {s}: audio from callee started ({f})", .{ session.call_id, from });
+
+        session.from_callee += 1;
         const dest = net.IpAddress{ .ip4 = net.Ip4Address{ .bytes = session.caller_ip.ip4.bytes, .port = session.caller_rtp_port } };
         try session.caller_sock.sendTo(packet, dest);
+    } else if (session.callee_rtp_port != 0) {
+        // Before the answer the callee's address is unknown, so early media
+        // would be reported falsely.
+        session.rejected += 1;
+        if (!session.warned) {
+            session.warned = true;
+            const caller = net.IpAddress{ .ip4 = .{ .bytes = session.caller_ip.ip4.bytes, .port = session.caller_rtp_port } };
+            const callee = net.IpAddress{ .ip4 = .{ .bytes = session.callee_ip.ip4.bytes, .port = session.callee_rtp_port } };
+            log.warn("call {s}: dropping audio from {f}; expected caller {f} or callee {f}", .{ session.call_id, from, caller, callee });
+        }
     }
+}
+
+test "relayPacket counts relayed and rejected packets" {
+    var sessions = testSessions();
+    defer sessions.deinit();
+    const loopback = net.Ip4Address.loopback(0).bytes;
+    const caller = net.IpAddress{ .ip4 = .{ .bytes = loopback, .port = 20000 } };
+    const callee = net.IpAddress{ .ip4 = .{ .bytes = loopback, .port = 20002 } };
+    const stranger = net.IpAddress{ .ip4 = .{ .bytes = loopback, .port = 20004 } };
+    const packet = [_]u8{ 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+    _ = try sessions.createSession("call-count", caller.ip4.port, caller, 0);
+    const session = sessions.getSession("call-count").?;
+
+    // Unanswered: a stranger may be the callee's early media.
+    try relayPacket(&packet, stranger, session);
+    try std.testing.expectEqual(0, session.rejected);
+
+    sessions.setCallee("call-count", callee, callee.ip4.port, 0);
+    for (0..2) |_| {
+        try relayPacket(&packet, caller, session);
+        try relayPacket(&packet, stranger, session);
+    }
+    try relayPacket(&packet, callee, session);
+    try std.testing.expectEqual(2, session.from_caller);
+    try std.testing.expectEqual(1, session.from_callee);
+    try std.testing.expectEqual(2, session.rejected);
+    try std.testing.expect(session.warned);
 }
 
 test "RTP header parse basic" {

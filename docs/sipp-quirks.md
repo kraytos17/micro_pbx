@@ -43,5 +43,5 @@ The relay matches the exact endpoint from SIP source address and SDP port. Run
 the callee with `-mi 127.0.0.1` and `-min_rtp_port`/`-max_rtp_port` equal to
 the `m=audio` port. The Python caller binds the port it offers.
 
-If `ss -uln` shows data queued on a relay port and the log has no `Forwarding`
+If `ss -uln` shows data queued on a relay port and the log has no `audio from`
 lines, the PBX is not reading the socket.
