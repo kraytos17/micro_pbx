@@ -54,11 +54,13 @@ fn pbxLog(
     stderr.writer.print(format ++ "\n", args) catch return;
 }
 
-const usage = "usage: micro_pbx [--bind IP] [--port N] [--advertise IP] [users.conf]";
+const usage = "usage: micro_pbx [--bind IP] [--port N] [--advertise IP] [--state FILE] [users.conf]";
 
 const Options = struct {
     config: pbx.Config = .{},
     users_path: []const u8 = "users.conf",
+    /// Registrations file; null keeps them in memory only.
+    state_path: ?[]const u8 = null,
 };
 
 /// Parses the arguments after the program name. `args.next()` yields them.
@@ -74,6 +76,8 @@ fn parseArgs(args: anytype) !Options {
         } else if (std.mem.eql(u8, arg, "--port")) {
             options.config.port = try std.fmt.parseInt(u16, args.next() orelse return error.MissingValue, 10);
             if (options.config.port == 0) return error.InvalidPort;
+        } else if (std.mem.eql(u8, arg, "--state")) {
+            options.state_path = args.next() orelse return error.MissingValue;
         } else if (std.mem.startsWith(u8, arg, "--")) {
             return error.UnknownOption;
         } else {
@@ -109,6 +113,7 @@ pub fn main(init: std.process.Init) !void {
     } else |err| {
         log.warn("users file {s} unreadable ({}), nobody can register or call", .{ options.users_path, err });
     }
+    if (options.state_path) |path| server.restoreRegistrations(path);
 
     const bind = config.bind;
     const ip = config.advertisedAddress();
@@ -126,10 +131,11 @@ test {
 }
 
 test "parseArgs reads options and the users path" {
-    var args = std.mem.tokenizeScalar(u8, "--bind 10.0.0.5 --port 5080 my.conf", ' ');
+    var args = std.mem.tokenizeScalar(u8, "--bind 10.0.0.5 --port 5080 --state regs my.conf", ' ');
     const options = try parseArgs(&args);
     try std.testing.expectEqual(5080, options.config.port);
     try std.testing.expectEqualStrings("my.conf", options.users_path);
+    try std.testing.expectEqualStrings("regs", options.state_path.?);
     try std.testing.expectEqual([4]u8{ 10, 0, 0, 5 }, options.config.advertisedAddress());
 }
 

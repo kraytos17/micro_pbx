@@ -214,6 +214,18 @@ pub const Pbx = struct {
         try proxy.handleRegister(req, from, &self.reg, &self.auth, &self.socket, resp_buf);
     }
 
+    /// Restores registrations from `path` and saves later changes there. Call
+    /// after the users are loaded.
+    pub fn restoreRegistrations(self: *Pbx, path: []const u8) void {
+        self.reg.state_path = path;
+        if (self.reg.load(path, &self.auth.users)) |count| {
+            log.info("restored {d} registrations from {s}", .{ count, path });
+        } else |err| switch (err) {
+            error.FileNotFound => log.info("no saved registrations at {s}", .{path}),
+            else => log.warn("cannot read {s}: {}", .{ path, err }),
+        }
+    }
+
     /// Fires due transaction timers, then frees terminated transactions.
     /// Sweeping comes last: tick() returns slices borrowing map memory.
     fn handleTimeout(self: *Pbx) void {

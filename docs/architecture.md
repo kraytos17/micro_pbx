@@ -127,7 +127,7 @@ A BYE or CANCEL that does not match gets 481.
 | Dialog state and its client transaction | per-dialog arena | `Pbx.dropCall` |
 | RTP session and relay sockets (bound at INVITE, busy ports skipped) | `rtp.Sessions` | `removeSession` or `deinit` |
 | Server transaction cache | `TransactionLayer` | `sweepTerminated` or `deinit` |
-| Registrations | `Registrar` | unregister, expiry or `deinit` |
+| Registrations (saved to `--state FILE` on each change) | `Registrar` | unregister, expiry or `deinit` |
 | Nonces | `Auth` | use, expiry, eviction or `deinit` |
 | Generated branches | caller's `[32]u8` stack buffer | copied if kept |
 

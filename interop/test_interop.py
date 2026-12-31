@@ -556,6 +556,50 @@ def test_pjsua_callee_hold(pbx, logs_dir):
             bob.wait_for("DISCONNECTED")
 
 
+def test_registration_survives_restart(tmp_path, logs_dir, pbx):
+    """With --state, a restarted PBX still knows where a user is."""
+    port = 5081
+    state = tmp_path / "registrations"
+    log_path = logs_dir / "pbx-state.log"
+
+    def start(out):
+        server = subprocess.Popen(
+            [str(ROOT / "zig-out" / "bin" / "micro_pbx"), "--port", str(port),
+             "--state", str(state), str(INT / "users.conf")],
+            stdout=out, stderr=subprocess.STDOUT)
+        time.sleep(0.5)
+        return server
+
+    def options_status():
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind((PBX_HOST, UAC_PORT))
+        sock.settimeout(3)
+        try:
+            sock.sendto(
+                f"OPTIONS sip:bob@127.0.0.1:{port} SIP/2.0\r\n"
+                f"Via: SIP/2.0/UDP 127.0.0.1:{UAC_PORT};branch=z9hG4bKstate\r\n"
+                "From: <sip:alice@127.0.0.1>;tag=s\r\n"
+                "To: <sip:bob@127.0.0.1>\r\n"
+                "Call-ID: state-1\r\nCSeq: 1 OPTIONS\r\n"
+                "Content-Length: 0\r\n\r\n".encode(), (PBX_HOST, port))
+            return sock.recv(65535).decode().split("\r\n")[0]
+        finally:
+            sock.close()
+
+    with open(log_path, "wb") as out:
+        server = start(out)
+        try:
+            register("bob", "bobpass", UAS_PORT, pbx_port=port)
+            server.terminate()
+            server.wait(timeout=5)
+            server = start(out)
+            assert options_status().startswith("SIP/2.0 200")
+        finally:
+            server.terminate()
+            server.wait(timeout=5)
+    assert "] error(" not in log_path.read_text(errors="replace")
+
+
 # Must stay last: asserts the whole run left no error-level PBX log behind
 # (retransmit/send failures, sweep failures and OOM paths all log here).
 def test_no_errors(pbx, logs_dir):

@@ -9,8 +9,8 @@ Limitations and open work. Last reviewed 2026-12-31.
 - No NAT traversal: peers must reach the advertised address directly, and send
   media from the address they signal from.
 - `a=rtcp` lines in SDP are not rewritten, so RTCP bypasses the relay.
-- Registrations are in memory and lost on restart. Credential changes need a
-  restart.
+- Without `--state`, registrations are lost on restart. Credential changes need
+  a restart.
 - A registration binds to the packet's source address, not the `Contact`
   header.
 - Forwarded requests carry a fixed set of headers; others are dropped.
@@ -43,7 +43,6 @@ and add what breaks to the bugs above.
 ## Later
 
 - Graceful shutdown on SIGTERM.
-- Registrations that survive a restart.
 - `Session-Expires`.
 - Use the `Contact` URI as the registered address.
 - 407 proxy authentication, if a client needs it.

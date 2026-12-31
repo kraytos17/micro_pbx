@@ -38,6 +38,7 @@ zig build                           # builds zig-out/bin/micro_pbx
 | `--advertise IP` | the `--bind` address, else `127.0.0.1` (this machine only) |
 | `--bind IP` | all interfaces |
 | `--port N` | 5060 |
+| `--state FILE` | none: registrations are lost on restart |
 | users file | `./users.conf` |
 
 There are no built-in accounts: without a users file nobody can register or

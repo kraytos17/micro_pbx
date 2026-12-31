@@ -47,6 +47,10 @@ pub const Registrar = struct {
     map: std.StringHashMap(Contact),
     allocator: std.mem.Allocator,
     io: std.Io,
+    /// A binding was added, refreshed or removed since the last `save`.
+    dirty: bool = false,
+    /// Where `persist` saves; null keeps bindings in memory only.
+    state_path: ?[]const u8 = null,
 
     /// Returns an empty registrar.
     pub fn init(allocator: std.mem.Allocator, io: std.Io) Registrar {
@@ -80,6 +84,7 @@ pub const Registrar = struct {
     ) !void {
         const now = std.Io.Timestamp.now(self.io, std.Io.Clock.real).toSeconds();
         const expires_at = now + @as(i64, expires);
+        self.dirty = true;
         const gop = try self.map.getOrPut(aor);
         if (gop.found_existing) {
             const entry = gop.value_ptr;
@@ -185,8 +190,75 @@ pub const Registrar = struct {
         return removed;
     }
 
+    /// Writes the bindings to `path`, one `aor ip port expires_at` line each,
+    /// replacing the file atomically. AORs containing spaces or control bytes
+    /// are left out: they would forge lines.
+    pub fn save(self: *Registrar, path: []const u8) !void {
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+        var it = self.map.iterator();
+        entries: while (it.next()) |entry| {
+            for (entry.key_ptr.*) |byte| {
+                if (byte <= ' ') continue :entries;
+            }
+
+            const ip = entry.value_ptr.address.ip4;
+            try out.writer.print("{s} {d}.{d}.{d}.{d} {d} {d}\n", .{
+                entry.key_ptr.*, ip.bytes[0], ip.bytes[1], ip.bytes[2], ip.bytes[3], ip.port, entry.value_ptr.expires_at,
+            });
+        }
+
+        const tmp = try self.allocator.print("{s}.tmp", .{path});
+        defer self.allocator.free(tmp);
+        const dir = std.Io.Dir.cwd();
+        try dir.writeFile(self.io, .{ .sub_path = tmp, .data = out.written() });
+        try dir.rename(tmp, dir, path, self.io);
+        self.dirty = false;
+    }
+
+    /// Restores bindings written by `save`, skipping malformed and expired lines
+    /// and users not in `users`. Returns how many were restored.
+    pub fn load(self: *Registrar, path: []const u8, users: *const std.StringHashMap([32]u8)) !usize {
+        const data = try std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(1 << 20));
+        defer self.allocator.free(data);
+
+        const now = std.Io.Timestamp.now(self.io, std.Io.Clock.real).toSeconds();
+        var restored: usize = 0;
+        var lines = std.mem.tokenizeScalar(u8, data, '\n');
+        while (lines.next()) |line| {
+            var fields = std.mem.tokenizeScalar(u8, line, ' ');
+            const aor = fields.next() orelse continue;
+            const ip = fields.next() orelse continue;
+            const port = std.fmt.parseInt(u16, fields.next() orelse continue, 10) catch continue;
+            const expires_at = std.fmt.parseInt(i64, fields.next() orelse continue, 10) catch continue;
+            const address = std.Io.net.Ip4Address.parse(ip, port) catch continue;
+            if (expires_at <= now) continue;
+            if (!users.contains(extractUsername(aor) orelse continue)) continue;
+            if (self.map.contains(aor)) continue;
+
+            const key = try self.allocator.dupe(u8, aor);
+            errdefer self.allocator.free(key);
+            // An empty Call-ID never matches, so the next REGISTER is accepted.
+            const call_id = try self.allocator.alloc(u8, 0);
+            try self.map.put(key, .{ .address = .{ .ip4 = address }, .expires_at = expires_at, .call_id = call_id, .cseq = 0 });
+            restored += 1;
+        }
+        return restored;
+    }
+
+    /// Saves unsaved changes to `state_path`. A failure is logged: the bindings
+    /// still work until a restart.
+    pub fn persist(self: *Registrar) void {
+        const path = self.state_path orelse return;
+        if (!self.dirty) return;
+        self.save(path) catch |err| {
+            log.err("cannot save registrations to {s}: {}", .{ path, err });
+        };
+    }
+
     /// Removes the AOR and its alias key, if present.
     pub fn unregister(self: *Registrar, aor: []const u8) void {
+        self.dirty = true;
         if (self.map.fetchRemove(aor)) |kv| {
             self.allocator.free(kv.key);
             self.allocator.free(kv.value.call_id);
@@ -204,6 +276,56 @@ pub const Registrar = struct {
         }
     }
 };
+
+test "bindings survive save and load" {
+    const io = std.testing.io;
+    const path = "registrar-state-test";
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    var users = std.StringHashMap([32]u8).init(std.testing.allocator);
+    defer users.deinit();
+    try users.put("alice", @splat('0'));
+    try users.put("mallory", @splat('0'));
+
+    const address = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 192, 168, 1, 5 }, .port = 5062 } };
+    var before = Registrar.init(std.testing.allocator, io);
+    defer before.deinit();
+    try before.register("sip:alice@pbx", address, 3600, "a", 1);
+    // A newline in an AOR must not forge a line for another user.
+    try before.register("sip:mallory@x\nsip:alice 10.0.0.1 5060 9999999999", address, 3600, "m", 1);
+    try before.save(path);
+    try std.testing.expect(!before.dirty);
+
+    var after = Registrar.init(std.testing.allocator, io);
+    defer after.deinit();
+    _ = try after.load(path, &users);
+    const found = after.lookup("sip:alice@pbx").?;
+    try std.testing.expect(std.Io.net.IpAddress.eql(&found.address, &address));
+    try std.testing.expect(std.Io.net.IpAddress.eql(&after.lookup("sip:alice").?.address, &address));
+    // The restored binding accepts the phone's next REGISTER.
+    try after.register("sip:alice@pbx", address, 3600, "a", 1);
+}
+
+test "load skips expired, unknown and malformed lines" {
+    const io = std.testing.io;
+    const path = "registrar-state-skip-test";
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data =
+        \\sip:alice 10.0.0.1 5060 1
+        \\sip:gone 10.0.0.1 5060 9999999999
+        \\sip:alice not-an-ip 5060 9999999999
+        \\garbage
+        \\sip:alice 10.0.0.2 5060 9999999999
+        \\
+    });
+    var users = std.StringHashMap([32]u8).init(std.testing.allocator);
+    defer users.deinit();
+    try users.put("alice", @splat('0'));
+
+    var reg = Registrar.init(std.testing.allocator, io);
+    defer reg.deinit();
+    try std.testing.expectEqual(1, try reg.load(path, &users));
+    try std.testing.expectEqual([4]u8{ 10, 0, 0, 2 }, reg.lookup("sip:alice").?.address.ip4.bytes);
+}
 
 test "register and lookup" {
     const io = std.testing.io;

@@ -42,6 +42,7 @@ on every push and pull request. It does not run the interop suite.
 | `pjsua_over_lan_address` | a call with `--bind` on the machine's LAN address |
 | `pjsua_callee_hold` | the callee holds and resumes |
 | `large_message_arrives_whole` | a 20 kB datagram is forwarded intact |
+| `registration_survives_restart` | with `--state`, a restarted PBX still finds the user |
 | `garbage_datagrams_ignored` | malformed input does not disturb the PBX |
 | `no_errors` | the PBX logged no errors during the run |
 
@@ -71,6 +72,7 @@ The PBX routes by source address, so these are fixed.
 | 5063 | silent contact (`SILENT_PORT`); nothing listens |
 | 5070 | SIPp callee and registered contact (`UAS_PORT`) |
 | 5080 | second PBX on the LAN address (`pjsua_over_lan_address`) |
+| 5081 | second PBX for the restart test |
 | 5090, 5092 | unit-test peers (`test_alice_addr`, `test_bob_addr`) |
 | 5100–5103 | `pjsua` phones in `test_multi.py` |
 | 5200–5210 | scripted phones |

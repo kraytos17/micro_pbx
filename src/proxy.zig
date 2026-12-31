@@ -288,6 +288,9 @@ pub fn handleRegister(
             else => return err,
         };
     }
+
+    // Before the 200, so that an acknowledged registration survives a restart.
+    registrar.persist();
     return try sendRegistered(socket, from_addr, resp_buf, req, expires);
 }
 
